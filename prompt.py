@@ -2808,7 +2808,7 @@ EP{ep_num}의 씬 플랜을 분석하여, 이 에피소드에서 필요하지만
 [기존 메인 캐릭터]
 {char_input}
 
-{f"[기존 확장 캐릭터]{chr(10)}{clip_text(expanded_characters, CTX_LIMITS["expanded"])}" if expanded_characters else ""}
+{f"[기존 확장 캐릭터]{chr(10)}{clip_text(expanded_characters, CTX_LIMITS['expanded'])}" if expanded_characters else ""}
 
 [장르]
 {gr}
