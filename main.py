@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.2.1 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.0 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -266,6 +266,44 @@
             '상무'가 일반 명사로 오집계된다.
     · 수정: _expand_name_tokens — 어절로 쪼개 한글 조각(2~4자)까지
             제외 집합에 포함. rebuild 시에도 시드 인물명 보존.
+
+★ v2.3.0 (2026-12-02) — 파이프라인 무결성 (끊긴 설계 위에 집필하던 문제)
+  실측: 「왕게임」 6월 백업(v2.1.9, 8플랜·16비트)
+    · 시즌 아크가 EP6 중간에서 끊김 (EP7·EP8, 4~12번 항목 전부 없음)
+    · 씬 플랜 8편 전부 S#15~21에서 끊김 (Beat 5~7 구간 없음).
+      설계가 아니라 대사 달린 대본으로 쓰여 출력 한도를 다 씀 (회당 대사 59~103줄)
+    · EP1 집필은 S#55까지 갔으나 S#22 이후는 플랜 없이 쓰임
+    · 캐릭터 바이블은 앞 4,000자만 집필 프롬프트에 들어감
+
+  [패치 Y] 출력 끊김 감지 + 자동 이어쓰기 + 연결 끊김 재시도
+    · stream_response가 stop_reason을 확인한다. max_tokens로 끊기면
+      받은 부분을 살려 이어 쓴다 (최대 4회). 스트리밍 연결이 끊겨도
+      받은 부분을 버리지 않고 이어 쓴다 (재시도 최대 2회).
+    · 단계별 출력 한도 상향: 아크 8,000→32,000 / 확장 8,000→16,000 /
+      씬 플랜 8,000→16,000 토큰.
+
+  [패치 Z] 설계 단계 전용 시스템 프롬프트 + 완결성 검사
+    · 시즌 아크·시리즈 확장·씬 플랜은 PLAN_SYSTEM_PROMPT로 호출한다
+      (집필용 씬 문법·지문·대사 규칙을 뺀 설계 전용).
+    · 씬 플랜 출력 계약: 씬당 헤딩 1줄 + 요약 2~3줄, 대사 줄 금지, 8비트 필수.
+    · check_season_arc / check_episode_plan — 빠진 회차·비트, 대본화 여부를
+      코드로 검사해 화면에 표시. 다시 생성 버튼 추가.
+    · STEP 4: 해당 비트의 씬 플랜 구간이 없으면 집필 버튼을 막는다.
+
+  [패치 AA] 입력 무손실 전달
+    · 캐릭터 바이블·시즌 아크·세계관·톤·트리트먼트를 글자 수로 자르지 않는다.
+      분량 이내면 전문, 넘으면 해당 회·해당 비트에 필요한 구간을 골라 싣는다.
+    · 작가가 쓴 회별 스토리라인(구조 칸)을 씬 플랜·집필 프롬프트에 전문 전달.
+    · 확장 인물·직업팩·시대팩은 character_extras로 분리 전달
+      (바이블 뒤에 붙였다가 4,000자 절단에 통째로 잘리던 문제).
+
+  [패치 AB] 기준 원고 입력 칸 (⑩) 신설
+    · 작가가 직접 쓴 문장을 집필 프롬프트에 싣는다. 금지 규칙이 아니라
+      실제 문장이 문체의 기준이 된다. inputs.style_reference.
+
+  [패치 AC] 모델 선택 + 사용량 표시
+    · 사이드바에서 집필·구조 모델 선택 (기본값은 기존 모델 유지).
+    · 호출별 입력·출력 토큰과 추정 비용 누적 표시. 백업 JSON에 usage_log 저장.
 """
 
 import streamlit as st
@@ -274,6 +312,7 @@ import anthropic
 import io
 import re
 import json
+import time
 from datetime import datetime
 
 from profession_pack import build_multi_profession_block, detect_profession_category
@@ -281,6 +320,11 @@ from period_pack import build_period_block_auto
 
 from prompt import (
     SYSTEM_PROMPT,
+    # ★ v2.3.0 — 설계 단계 전용 시스템 프롬프트 + 완결성 검사
+    PLAN_SYSTEM_PROMPT,
+    check_season_arc,
+    check_episode_plan,
+    extract_beat_plan_section,
     GENRE_RULES,
     SEASON_BEATS_8,
     SEASON_BEATS_6,
@@ -319,8 +363,8 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.2.1"
-ENGINE_BUILD_DATE = "2026-08-04"
+ENGINE_VERSION = "v2.3.0"
+ENGINE_BUILD_DATE = "2026-12-02"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1627,19 +1671,42 @@ details[open] > div { background-color: var(--card) !important; }
 # ──────────────────────────────────────────────
 # 모델 & 토큰 설정
 # ──────────────────────────────────────────────
-MODEL_WRITE = "claude-opus-4-6"       # 집필 (비트 쓰기, 다시 쓰기) — 최고 품질
-MODEL_PLAN  = "claude-sonnet-4-6"    # 구조 작업 (시즌 아크, 씬 플랜, 요소 추출) — 비용 효율
-MAX_TOKENS_ARC = 8000
-MAX_TOKENS_PLAN = 8000
+MODEL_WRITE = "claude-opus-4-6"       # 집필 기본값 (비트 쓰기, 다시 쓰기)
+MODEL_PLAN  = "claude-sonnet-4-6"    # 구조 작업 기본값 (시즌 아크, 씬 플랜, 요소 추출)
+# ★ v2.3.0 — 사이드바에서 선택 가능한 모델. 기본값은 기존 모델 그대로 둔다
+#   (같은 비트를 두 모델로 써서 비교할 수 있도록). 4-6 계열은 2027-02 이후 종료 예정.
+MODEL_WRITE_OPTIONS = ["claude-opus-4-6", "claude-opus-5-5"]
+MODEL_PLAN_OPTIONS = ["claude-sonnet-4-6", "claude-sonnet-5-5"]
+# 100만 토큰당 USD (입력, 출력) — platform.claude.com 모델 개요, 2026-12-02 확인
+MODEL_PRICES = {
+    "claude-opus-4-6": (5.0, 25.0),
+    "claude-sonnet-4-6": (3.0, 15.0),
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
+}
+# ★ v2.3.0 — 출력 한도 상향. 6월 백업에서 아크·확장·씬 플랜이 전부 8,000에서 끊겼다.
+MAX_TOKENS_ARC = 32000
+MAX_TOKENS_EXPAND = 16000
+MAX_TOKENS_PLAN = 16000
 MAX_TOKENS_BEAT = 16000
 MAX_TOKENS_REWRITE = 16000
+MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
+MAX_RETRIES = 2         # 연결 끊김·과부하 재시도 최대 횟수
+
+
+def _write_model() -> str:
+    return st.session_state.get("model_write") or MODEL_WRITE
+
+
+def _plan_model() -> str:
+    return st.session_state.get("model_plan") or MODEL_PLAN
 
 
 # ──────────────────────────────────────────────
 # 브랜드 헤더 — Creator Engine과 동일 패턴
 # ──────────────────────────────────────────────
 render_header("SERIES ENGINE", tagline="STREAMING SERIES")
-st.caption(f"집필: {MODEL_WRITE} · 구조: {MODEL_PLAN}")
+st.caption(f"집필: {_write_model()} · 구조: {_plan_model()}")
 
 
 # ──────────────────────────────────────────────
@@ -1654,22 +1721,130 @@ def get_client():
     return anthropic.Anthropic(api_key=api_key)
 
 
-def stream_response(system: str, user_prompt: str, max_tokens: int, model: str = ""):
-    """Claude API 스트리밍 호출. model 미지정 시 WRITE 모델 사용."""
-    use_model = model or MODEL_WRITE
+_CONTINUE_INSTRUCTION = (
+    "직전 출력이 분량 한도에서 끊겼다. 끊긴 지점 바로 다음 글자부터 이어서 쓴다. "
+    "이미 쓴 내용을 반복하지 않는다. 인사말·설명·머리말 없이 본문만 쓴다. "
+    "남은 항목을 끝까지 완성한다."
+)
+_RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """연결 끊김·시간 초과·과부하처럼 다시 시도하면 되는 오류인지 판별."""
+    if isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError)):
+        return True
+    if isinstance(exc, anthropic.APIStatusError):
+        return getattr(exc, "status_code", 0) in _RETRYABLE_STATUS
+    # 스트리밍 도중 끊기면 httpx 예외가 그대로 올라온다 (RemoteProtocolError 등)
+    # SDK 버전에 따라 httpx / httpx2 / httpcore 중 하나다.
+    return type(exc).__module__.split(".")[0].startswith(("httpx", "httpcore"))
+
+
+def _join_continuation(prev: str, nxt: str) -> str:
+    """이어쓰기 결과를 붙인다. 모델이 끊긴 지점 앞부분을 다시 쓴 경우 겹친 만큼 덜어낸다."""
+    if not prev:
+        return nxt
+    if not nxt:
+        return prev
+    max_k = min(200, len(prev), len(nxt))
+    for k in range(max_k, 7, -1):
+        if prev.endswith(nxt[:k]):
+            return prev + nxt[k:]
+    return prev + nxt
+
+
+def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
+    """호출 사용량을 세션에 누적한다 (사이드바 표시 + 백업 저장)."""
+    log = st.session_state.get("usage_log")
+    if not isinstance(log, list):
+        log = []
+    log.append({
+        "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "label": label,
+        "model": model,
+        "in": int(in_tok),
+        "out": int(out_tok),
+        "cont": int(continuations),
+        "stop": stop_reason,
+    })
+    st.session_state["usage_log"] = log[-600:]
+
+
+def stream_response(system: str, user_prompt: str, max_tokens: int, model: str = "", label: str = ""):
+    """Claude API 스트리밍 호출. model 미지정 시 집필 모델 사용.
+
+    ★ v2.3.0
+    - 출력이 max_tokens에서 끊기면 받은 부분을 살려 자동으로 이어 쓴다.
+    - 스트리밍 연결이 끊기거나 서버가 과부하면 다시 시도한다.
+      이미 받은 부분이 있으면 버리지 않고 거기서부터 이어 쓴다.
+    - 입력·출력 토큰을 usage_log에 누적한다.
+    """
+    use_model = model or _write_model()
     client = get_client()
-    collected = []
     placeholder = st.empty()
-    with client.messages.stream(
-        model=use_model,
-        max_tokens=max_tokens,
-        system=system,
-        messages=[{"role": "user", "content": user_prompt}],
-    ) as stream:
-        for text in stream.text_stream:
-            collected.append(text)
-            placeholder.markdown("".join(collected))
-    return "".join(collected)
+    base_messages = [{"role": "user", "content": user_prompt}]
+    messages = list(base_messages)
+    full = ""
+    continuations = 0
+    retries = 0
+    in_tok = 0
+    out_tok = 0
+    stop_reason = ""
+
+    while True:
+        chunk = []
+        try:
+            with client.messages.stream(
+                model=use_model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=messages,
+            ) as stream:
+                for text in stream.text_stream:
+                    chunk.append(text)
+                    placeholder.markdown(full + "".join(chunk))
+                final = stream.get_final_message()
+            stop_reason = getattr(final, "stop_reason", "") or ""
+            usage = getattr(final, "usage", None)
+            if usage is not None:
+                in_tok += getattr(usage, "input_tokens", 0) or 0
+                out_tok += getattr(usage, "output_tokens", 0) or 0
+        except Exception as exc:
+            if not _is_retryable_error(exc):
+                raise
+            part = "".join(chunk)
+            retries += 1
+            if len(part) >= 300:
+                full = _join_continuation(full, part)
+            if retries > MAX_RETRIES:
+                if full:
+                    stop_reason = "connection_error"
+                    break
+                raise
+            time.sleep(2 * retries)
+            if full:
+                messages = base_messages + [
+                    {"role": "assistant", "content": full},
+                    {"role": "user", "content": _CONTINUE_INSTRUCTION},
+                ]
+            continue
+
+        full = _join_continuation(full, "".join(chunk))
+        if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS and full:
+            continuations += 1
+            messages = base_messages + [
+                {"role": "assistant", "content": full},
+                {"role": "user", "content": _CONTINUE_INSTRUCTION},
+            ]
+            continue
+        break
+
+    placeholder.markdown(full)
+    _log_usage(label, use_model, in_tok, out_tok, continuations, stop_reason)
+    st.session_state["_last_call"] = {
+        "label": label, "stop": stop_reason, "cont": continuations,
+    }
+    return full
 
 
 # ──────────────────────────────────────────────
@@ -1681,6 +1856,7 @@ DEFAULTS = {
         "logline": "", "intention": "", "gns": "",
         "characters": "", "world": "", "structure": "",
         "scenes": "", "treatment": "", "tone": "",
+        "style_reference": "",  # ★ v2.3.0 — 기준 원고 (작가가 직접 쓴 문장)
     },
     "num_episodes": 8,
     "duration": 50,
@@ -1703,6 +1879,7 @@ DEFAULTS = {
     "_beat_validation": {},     # ★ v2.2.0 — 마지막 비트 자동 검증 결과 (표시용)
     "expression_exemptions": [],  # ★ v2.2.1 — 작품별 면제 문구 (플롯 필수 계량)
     "docx_auto_scene_number": True,  # ★ v2.2.1 — DOCX 씬 번호 자동 재채번
+    "usage_log": [],  # ★ v2.3.0 — 호출별 토큰 사용량 (백업에 저장)
 }
 
 for k, v in DEFAULTS.items():
@@ -1720,6 +1897,51 @@ _pending_sync = st.session_state.pop("_pending_widget_sync", None)
 if _pending_sync:
     for _wk, _wv in _pending_sync.items():
         st.session_state[_wk] = _wv
+
+
+# ★ v2.3.0 — 사이드바: 모델 선택 + 사용량
+# 위젯이 그려지기 전이므로 key 초기값을 직접 넣을 수 있다 (value=/index= 미사용).
+if st.session_state.get("model_write") not in MODEL_WRITE_OPTIONS:
+    st.session_state["model_write"] = MODEL_WRITE
+if st.session_state.get("model_plan") not in MODEL_PLAN_OPTIONS:
+    st.session_state["model_plan"] = MODEL_PLAN
+
+with st.sidebar:
+    st.markdown("**모델**")
+    st.selectbox(
+        "집필 모델", MODEL_WRITE_OPTIONS, key="model_write",
+        help="비트 집필·다시 쓰기에 쓰는 모델입니다. 같은 비트를 두 모델로 써서 비교할 수 있습니다.",
+    )
+    st.selectbox(
+        "구조 모델", MODEL_PLAN_OPTIONS, key="model_plan",
+        help="시즌 아크·시리즈 확장·씬 플랜에 쓰는 모델입니다.",
+    )
+    st.caption("4-6 계열은 2027년 2월 이후 종료 예정입니다.")
+
+    _ulog = st.session_state.get("usage_log") or []
+    if _ulog:
+        _tot_in = sum(int(u.get("in", 0)) for u in _ulog)
+        _tot_out = sum(int(u.get("out", 0)) for u in _ulog)
+        _cost = 0.0
+        _unpriced = False
+        for u in _ulog:
+            _price = MODEL_PRICES.get(u.get("model", ""))
+            if _price:
+                _cost += int(u.get("in", 0)) * _price[0] / 1_000_000 + int(u.get("out", 0)) * _price[1] / 1_000_000
+            else:
+                _unpriced = True
+        st.markdown("**사용량 (이 작품 누적)**")
+        st.caption(
+            f"호출 {len(_ulog)}회 · 입력 {_tot_in:,} · 출력 {_tot_out:,} 토큰\n\n"
+            f"추정 비용 ${_cost:,.2f}" + (" (일부 모델 단가 미등록)" if _unpriced else "")
+        )
+        _last = _ulog[-1]
+        _last_note = f"직전 호출: 입력 {int(_last.get('in', 0)):,} · 출력 {int(_last.get('out', 0)):,}"
+        if int(_last.get("cont", 0)):
+            _last_note += f" · 이어쓰기 {int(_last.get('cont', 0))}회"
+        if _last.get("stop") in ("max_tokens", "connection_error"):
+            _last_note += " · ⚠️ 끝까지 완성되지 않음"
+        st.caption(_last_note)
 
 
 # ──────────────────────────────────────────────
@@ -3344,10 +3566,18 @@ with col_s1:
         index=1 if st.session_state["num_episodes"] == 8 else 0,
     )
 with col_s2:
-    dur_options = [40, 50, 60]
+    dur_options = [40, 50, 55, 60]
+    # ★ v2.3.0 — 백업에 목록 밖의 분량(예: 55)이 들어 있어도 앱이 멈추지 않게 한다.
+    #   (r17 입력 JSON duration=55 복원 시 ValueError로 앱 전체가 죽던 문제)
+    try:
+        _dur_now = int(st.session_state.get("duration") or 50)
+    except (TypeError, ValueError):
+        _dur_now = 50
+    if _dur_now not in dur_options:
+        dur_options = sorted(dur_options + [_dur_now])
     st.session_state["duration"] = st.selectbox(
         "⏱️ 에피소드 분량 (분)", dur_options,
-        index=dur_options.index(st.session_state["duration"]),
+        index=dur_options.index(_dur_now),
     )
 with col_s3:
     genre_options = list(GENRE_RULES.keys())
@@ -3407,6 +3637,9 @@ INPUT_FIELDS = [
     ("scenes",     "⑦ 장면 설계",          "에피소드별 핵심 장면"),
     ("treatment",  "⑧ 트리트먼트",         "에피소드별 분할 트리트먼트"),
     ("tone",       "⑨ 톤 문서",            "Tone Document (시리즈 톤 지속성 규칙 포함)"),
+    # ★ v2.3.0 — 기준 원고. 집필 프롬프트에만 실린다 (설계 단계에는 싣지 않음).
+    ("style_reference", "⑩ 기준 원고 (작가 문장)",
+     "작가가 직접 쓰거나 고친 원고 몇 씬을 붙여 넣으세요. 집필 문장의 호흡·대사 길이·어휘가 이 원고를 따릅니다. 비워 두면 규칙만으로 집필합니다."),
 ]
 
 # ★ v1.8 — Creator Engine JSON 자동 로더
@@ -3484,7 +3717,7 @@ with st.expander("⚡ Creator Engine JSON 업로드 (자동 채우기)", expande
         except Exception as e:
             st.error(f"로드 중 오류: {e}")
 
-with st.expander("📝 Creator Engine 결과 붙여넣기 (9칸)", expanded=not st.session_state["season_arc"]):
+with st.expander("📝 Creator Engine 결과 붙여넣기 (9칸 + 기준 원고)", expanded=not st.session_state["season_arc"]):
     # ★ v2.0.5 — 작품 제목 (백업 파일명·사이드바·PDF 푸터에 사용)
     _title_widget_key = "input_title"
     st.session_state.setdefault(_title_widget_key, st.session_state["inputs"].get("title", ""))
@@ -3500,6 +3733,8 @@ with st.expander("📝 Creator Engine 결과 붙여넣기 (9칸)", expanded=not 
         height = 200 if key == "characters" else 120
         # ★ v1.8 패치: value= 제거 → setdefault로 초기값 주입 (안티패턴 회피)
         widget_key = f"input_{key}"
+        # ★ v2.3.0 — 구버전 백업에는 없는 칸이 있을 수 있다 (KeyError 방지)
+        st.session_state["inputs"].setdefault(key, "")
         st.session_state.setdefault(widget_key, st.session_state["inputs"][key])
         st.text_area(
             label,
@@ -3523,7 +3758,23 @@ dur = st.session_state["duration"]
 genre = st.session_state["genre"]
 
 if st.session_state["season_arc"]:
-    with st.expander("✅ 시즌 아크 (완료)", expanded=False):
+    # ★ v2.3.0 — 시즌 아크 완결성 검사
+    _arc_chk = check_season_arc(st.session_state["season_arc"], ne)
+    if not _arc_chk["ok"]:
+        _arc_msgs = []
+        if _arc_chk["missing_eps"]:
+            _arc_msgs.append("빠진 회차: " + ", ".join(f"EP{n}" for n in _arc_chk["missing_eps"]))
+        if _arc_chk["missing_sections"]:
+            _arc_msgs.append("빠진 항목 번호: " + ", ".join(str(n) for n in _arc_chk["missing_sections"]))
+        st.error(
+            "시즌 아크가 끝까지 완성되지 않았습니다. " + " / ".join(_arc_msgs)
+            + "\n\n이 상태로 씬 플랜을 만들면 빠진 회차는 근거 없이 쓰입니다. 아래에서 다시 설계하세요."
+        )
+    with st.expander("✅ 시즌 아크 (완료)" if _arc_chk["ok"] else "⚠️ 시즌 아크 (미완성)", expanded=False):
+        _regen_arc_ok = st.checkbox("시즌 아크를 지우고 다시 설계합니다", key="regen_arc_confirm")
+        if st.button("🔄 시즌 아크 다시 설계", key="regen_arc_btn", disabled=not _regen_arc_ok):
+            st.session_state["season_arc"] = ""
+            st.rerun()
         st.markdown(st.session_state["season_arc"])
         col_d1, col_d2 = st.columns(2)
         with col_d1:
@@ -3552,7 +3803,7 @@ else:
             showrunner_notes=st.session_state.get("showrunner_notes", ""),
         )
         with st.spinner("시즌 아크를 설계하고 있습니다..."):
-            result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=MODEL_PLAN)
+            result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=_plan_model(), label="시즌 아크")
         st.session_state["season_arc"] = result
         st.rerun()
 
@@ -3618,7 +3869,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("캐릭터 확장을 분석하고 있습니다..."):
-                result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=MODEL_PLAN)
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
             st.session_state["expanded_characters"] = result
             st.rerun()
     else:
@@ -3636,7 +3887,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("사건을 보강하고 있습니다..."):
-                result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=MODEL_PLAN)
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
             st.session_state["expanded_events"] = result
             st.rerun()
     elif st.session_state.get("expanded_events"):
@@ -3654,7 +3905,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("핵심 요소를 추출하고 있습니다..."):
-                result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=MODEL_PLAN)
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
             st.session_state["story_elements"] = result
             st.rerun()
     elif st.session_state["story_elements"]:
@@ -3685,7 +3936,28 @@ if st.session_state["season_arc"]:
 
     for ep in range(1, ne + 1):
         if ep in st.session_state["episode_plans"]:
-            with st.expander(f"✅ EP{ep} 씬 플랜", expanded=False):
+            # ★ v2.3.0 — 씬 플랜 완결성 검사
+            _plan_chk = check_episode_plan(st.session_state["episode_plans"][ep])
+            _plan_title = f"✅ EP{ep} 씬 플랜" if _plan_chk["ok"] else f"⚠️ EP{ep} 씬 플랜 (점검 필요)"
+            with st.expander(_plan_title, expanded=False):
+                if not _plan_chk["ok"]:
+                    _plan_msgs = []
+                    if _plan_chk["missing_beats"]:
+                        _plan_msgs.append("빠진 비트: " + ", ".join(f"Beat {b}" for b in _plan_chk["missing_beats"]))
+                    if _plan_chk["dialogue_lines"] > 12:
+                        _plan_msgs.append(f"대사 줄 {_plan_chk['dialogue_lines']}개 (설계가 아니라 대본으로 쓰임)")
+                    if not _plan_chk["has_footer"]:
+                        _plan_msgs.append("마지막 점검 목록 없음 (중간에 끊김)")
+                    st.error(
+                        f"EP{ep} 씬 플랜이 완성되지 않았습니다. " + " / ".join(_plan_msgs)
+                        + f" · 마지막 씬 번호 S#{_plan_chk['max_scene']}"
+                    )
+                _regen_plan_ok = st.checkbox(
+                    f"EP{ep} 씬 플랜을 지우고 다시 생성합니다", key=f"regen_plan_confirm_{ep}"
+                )
+                if st.button(f"🔄 EP{ep} 씬 플랜 다시 생성", key=f"regen_plan_btn_{ep}", disabled=not _regen_plan_ok):
+                    del st.session_state["episode_plans"][ep]
+                    st.rerun()
                 st.markdown(st.session_state["episode_plans"][ep])
                 build_txt_download(st.session_state["episode_plans"][ep], f"EP{ep}_scene_plan.txt")
 
@@ -3707,7 +3979,7 @@ if st.session_state["season_arc"]:
                         locked_block=_get_locked_block(),
                     )
                     with st.spinner(f"EP{ep} 인물을 설계하고 있습니다..."):
-                        result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=MODEL_PLAN)
+                        result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
                     if "ep_characters" not in st.session_state:
                         st.session_state["ep_characters"] = {}
                     st.session_state["ep_characters"][ep] = result
@@ -3756,7 +4028,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner(f"EP{next_ep} 씬 플랜을 작성하고 있습니다..."):
-                result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_PLAN, model=MODEL_PLAN)
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_PLAN, model=_plan_model(), label=f"EP{next_ep} 씬 플랜")
             st.session_state["episode_plans"][next_ep] = result
             st.rerun()
 
@@ -3888,12 +4160,14 @@ if st.session_state["episode_plans"]:
             char_bible = st.session_state["inputs"].get("characters", "")
             # v1.7.1: 에피소드별 추가 인물 정보를 캐릭터 바이블에 합산
             ep_extra_chars = st.session_state.get("ep_characters", {}).get(selected_ep, "")
+            # ★ v2.3.0 — 부가 정보는 바이블 뒤에 붙이지 않고 따로 모아 전달한다
+            char_extras = ""
             if ep_extra_chars:
-                char_bible += f"\n\n[EP{selected_ep} 추가 인물 — 게스트/카메오/기능적 조연]\n{ep_extra_chars}"
+                char_extras += f"\n\n[EP{selected_ep} 추가 인물 — 게스트/카메오/기능적 조연]\n{ep_extra_chars}"
             # 시즌 확장 캐릭터도 합산
             expanded_chars = st.session_state.get("expanded_characters", "")
             if expanded_chars:
-                char_bible += f"\n\n[시리즈 확장 캐릭터]\n{expanded_chars[:2000]}"
+                char_extras += f"\n\n[시리즈 확장 캐릭터]\n{expanded_chars[:6000]}"
 
             # v1.8: Profession Pack — 캐릭터 직업 디테일 자동 주입
             profession_block = ""
@@ -3905,7 +4179,7 @@ if st.session_state["episode_plans"]:
                         {"name": "", "occupation": prof_text}
                     ])
                     if profession_block:
-                        char_bible += f"\n\n{profession_block[:3000]}"
+                        char_extras += f"\n\n{profession_block[:3000]}"
             except Exception:
                 pass
 
@@ -3918,15 +4192,31 @@ if st.session_state["episode_plans"]:
                 if combined_text.strip():
                     period_block = build_period_block_auto(combined_text)
                     if period_block:
-                        char_bible += f"\n\n{period_block[:2000]}"
+                        char_extras += f"\n\n{period_block[:2000]}"
             except Exception:
                 pass
+
+            # ★ v2.3.0 — 이 비트의 씬 플랜 구간이 있는지 확인. 없으면 집필을 막는다.
+            _beat_plan_sec = extract_beat_plan_section(
+                st.session_state["episode_plans"][selected_ep], next_beat
+            )
+            _can_write = True
+            if not _beat_plan_sec:
+                st.error(
+                    f"EP{selected_ep} 씬 플랜에 Beat {next_beat} 구간이 없습니다. "
+                    "플랜 없이 쓰면 모델이 사건을 지어냅니다. STEP 3에서 씬 플랜을 다시 생성하세요."
+                )
+                _can_write = st.checkbox(
+                    "씬 플랜 구간 없이 집필합니다 (권장하지 않음)",
+                    key=f"force_write_{selected_ep}_{next_beat}",
+                )
 
             if st.button(
                 f"🖊️ EP{selected_ep} Beat {next_beat} [{beat_info['name']}] 집필",
                 key=f"write_{selected_ep}_{next_beat}",
                 type="primary",
                 use_container_width=True,
+                disabled=not _can_write,
             ):
                 # v1.7: 비트 구조 유형 추적
                 prev_struct = st.session_state.get("beat_structure_types", {}).get(
@@ -3979,9 +4269,14 @@ if st.session_state["episode_plans"]:
                     is_first_beat_of_episode=(next_beat == 0),
                     # ★ v2.0.9 — 세계관/스케일 전문 주입 (글로벌 스케일 축소 방지)
                     world_setting=st.session_state.get("inputs", {}).get("world", ""),
+                    # ★ v2.3.0 — 확장 인물·직업팩·시대팩 분리 전달
+                    character_extras=char_extras,
                 )
                 with st.spinner(f"EP{selected_ep} Beat {next_beat}을 집필하고 있습니다..."):
-                    result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_BEAT)
+                    result = stream_response(
+                        SYSTEM_PROMPT, prompt, MAX_TOKENS_BEAT,
+                        label=f"EP{selected_ep} Beat {next_beat} 집필",
+                    )
                 st.session_state["episode_beats"][bk(selected_ep, next_beat)] = result
 
                 # ★ v2.0 — 시즌 표현 누적 DB 갱신
@@ -4198,6 +4493,7 @@ _BACKUP_KEYS = [
     "monitoring_feedback",   # v2.0.4
     "showrunner_notes",      # v2.0.4
     "expression_exemptions", # ★ v2.2.1 — 작품별 면제 문구
+    "usage_log",             # ★ v2.3.0 — 호출별 토큰 사용량
 ]
 
 

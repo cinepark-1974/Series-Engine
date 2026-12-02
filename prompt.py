@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# BLUE JEANS SERIES ENGINE v2.2.1
+# BLUE JEANS SERIES ENGINE v2.3.0
 # prompt.py — Full Version (Creator Engine v1.9 + Writer Engine v2.2 동기화)
 # © 2026 BLUE JEANS PICTURES
 #
@@ -2165,8 +2165,22 @@ BEAT_STRUCTURE_TYPES = [
 EP_SCENE_TARGETS = {
     40: {"scenes": "30~40씬", "pages": "~40페이지", "beat_scenes": "4~5씬/비트"},
     50: {"scenes": "40~50씬", "pages": "~50페이지", "beat_scenes": "5~6씬/비트"},
+    55: {"scenes": "45~55씬", "pages": "~55페이지", "beat_scenes": "6씬 안팎/비트"},  # ★ v2.3.0
     60: {"scenes": "50~60씬", "pages": "~60페이지", "beat_scenes": "6~7씬/비트"},
 }
+
+
+def get_scene_target(duration) -> dict:
+    """★ v2.3.0 — 분량에 맞는 씬 목표. 표에 없는 분량은 가장 가까운 값을 쓴다
+    (이전에는 표에 없으면 무조건 50분 기준으로 떨어졌다)."""
+    try:
+        d = int(duration)
+    except (TypeError, ValueError):
+        d = 50
+    if d in EP_SCENE_TARGETS:
+        return EP_SCENE_TARGETS[d]
+    nearest = min(EP_SCENE_TARGETS.keys(), key=lambda k: abs(k - d))
+    return EP_SCENE_TARGETS[nearest]
 
 
 # ═══════════════════════════════════════════════════════════
@@ -2267,6 +2281,267 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 
 
 # ═══════════════════════════════════════════════════════════
+# ★ v2.3.0 — 입력 무손실 전달 + 단계별 완결성 검증
+#
+# 원인 (「왕게임」 6월 백업 실측):
+#   1) 시즌 아크·시리즈 확장·씬 플랜 8편이 전부 출력 한도(8,000토큰)에서
+#      문장 중간에 끊겼다. 아크는 EP6까지만, 씬 플랜은 S#15~21까지만 있었다.
+#   2) 씬 플랜이 '설계'가 아니라 대사 달린 대본으로 쓰였다 (회당 대사 59~103줄).
+#   3) 집필 프롬프트가 캐릭터 바이블을 앞 4,000자만, 시즌 아크를 앞 2,500자만
+#      잘라 받았다. 작가가 쓴 회별 스토리라인(구조 칸)은 아예 전달되지 않았다.
+# 해결: 글자 수로 자르던 자리를 '필요한 구간을 골라 전문 전달'로 바꾸고,
+#       각 단계 출력이 완결됐는지 코드로 검사한다.
+# ═══════════════════════════════════════════════════════════
+import re as _re_v23
+
+# 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
+CTX_LIMITS = {
+    "characters": 16000,
+    "structure": 24000,
+    "season_arc": 14000,
+    "world": 6000,
+    "treatment": 6000,
+    "tone": 3000,
+    "style_reference": 5000,
+    "episode_plan": 20000,
+    "expanded": 8000,
+}
+
+
+def clip_text(text: str, limit: int) -> str:
+    """limit 이내면 전문. 넘으면 줄 경계에서 자르고 잘렸다는 사실을 표시한다."""
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    if cut < int(limit * 0.6):
+        cut = limit
+    return text[:cut].rstrip() + "\n…(이하 분량 초과로 생략)"
+
+
+_CHAR_HEADER_RE = _re_v23.compile(r"(?m)^\[[^\]\n]{1,40}\][^\n]*$")
+
+
+def split_character_blocks(bible: str) -> list:
+    """캐릭터 바이블을 '[역할] 이름' 헤더 기준으로 인물 블록으로 나눈다.
+    반환: [(이름, 블록 전문), ...]. 헤더가 2개 미만이면 빈 리스트."""
+    bible = bible or ""
+    heads = [m for m in _CHAR_HEADER_RE.finditer(bible)]
+    if len(heads) < 2:
+        return []
+    blocks = []
+    if heads[0].start() > 0 and bible[:heads[0].start()].strip():
+        blocks.append(("", bible[:heads[0].start()].rstrip()))
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(bible)
+        header = m.group(0)
+        name = header.split("]", 1)[1].strip()
+        blocks.append((name, bible[m.start():end].rstrip()))
+    return blocks
+
+
+def _condense_character_block(block_text: str) -> str:
+    """이 비트에 나오지 않는 인물은 헤더 + 직업·목표·말투만 남긴다."""
+    lines = block_text.split("\n")
+    keep = [lines[0]]
+    for ln in lines[1:]:
+        s = ln.strip()
+        if s.startswith(("occupation:", "goal:", "speech_pattern:")):
+            keep.append("  " + (s if len(s) <= 220 else s[:220] + "…"))
+    return "\n".join(keep)
+
+
+def select_character_blocks(bible: str, focus_text: str = "", limit: int = 0) -> str:
+    """캐릭터 바이블을 프롬프트에 싣는다.
+    - limit 이내면 전문을 그대로 싣는다.
+    - 넘으면 주인공(첫 블록)과 focus_text(이 비트의 씬 플랜)에 이름이 나오는
+      인물은 전문, 나머지는 요약으로 싣는다. 앞에서부터 글자 수로 자르지 않는다."""
+    bible = bible or ""
+    limit = limit or CTX_LIMITS["characters"]
+    if len(bible) <= limit:
+        return bible
+    blocks = split_character_blocks(bible)
+    if not blocks:
+        return clip_text(bible, limit)
+    focus_text = focus_text or ""
+    out = []
+    for idx, (name, text) in enumerate(blocks):
+        short_name = name.split("(")[0].split(":")[0].strip()
+        in_focus = bool(short_name) and short_name in focus_text
+        if idx == 0 or in_focus or not short_name or not focus_text:
+            out.append(text)
+        else:
+            out.append(_condense_character_block(text))
+    return clip_text("\n".join(out), limit)
+
+
+_EP_HEADER_RE = _re_v23.compile(
+    r"(?m)^[ \t]*(?:\(\d+\)[ \t]*)?(?:EP[ \t]*0?(\d{1,2})\b|(\d{1,2})화\b|제[ \t]*(\d{1,2})[ \t]*[화회])"
+)
+_SECTION_LINE_RE = _re_v23.compile(r"(?m)^\[[^\]\n]+\][ \t]*$")
+
+
+def extract_episode_storyline(structure: str, ep_num: int, limit: int = 6000) -> str:
+    """구조 칸에서 작가가 쓴 해당 회 스토리라인만 뽑는다.
+    '1화 — ', 'EP 1.', '(1) EP 1.' 처럼 줄 머리에 회차가 오는 구간을 찾는다."""
+    structure = structure or ""
+    heads = []
+    for m in _EP_HEADER_RE.finditer(structure):
+        num = next((g for g in m.groups() if g), None)
+        if num:
+            heads.append((m.start(), int(num)))
+    start = next((pos for pos, n in heads if n == ep_num), -1)
+    if start < 0:
+        return ""
+    ends = [pos for pos, n in heads if pos > start and n != ep_num]
+    ends += [m.start() for m in _SECTION_LINE_RE.finditer(structure) if m.start() > start]
+    end = min(ends) if ends else len(structure)
+    return clip_text(structure[start:end].strip(), limit)
+
+
+def extract_episode_treatment(treatment: str, ep_num: int) -> str:
+    """트리트먼트 칸에서 해당 회 줄만 뽑는다 ('EP3화', 'EP 3', '3화'). 없으면 빈 문자열."""
+    treatment = treatment or ""
+    pat = _re_v23.compile(r"EP[ \t]*0?%d(?:화|\b)|(?<!\d)%d화" % (ep_num, ep_num))
+    lines = [ln.strip() for ln in treatment.split("\n") if pat.search(ln)]
+    return "\n".join(lines)
+
+
+def _arc_ep_section(season_arc: str, ep_num: int) -> str:
+    pat = _re_v23.compile(r"(?m)^[#\*\s]*EP[ \t]*0?%d\b[^\n]*$" % ep_num)
+    m = pat.search(season_arc)
+    if not m:
+        return ""
+    nxt = _re_v23.compile(r"(?m)^(?:[#\*\s]*EP[ \t]*0?\d{1,2}\b|#{2,4}[ \t]*\d{1,2}\.)")
+    n = nxt.search(season_arc, m.end())
+    return season_arc[m.start():n.start() if n else len(season_arc)].strip()
+
+
+def _arc_numbered_section(season_arc: str, number: int) -> str:
+    pat = _re_v23.compile(r"(?m)^#{2,4}[ \t]*%d\.[^\n]*$" % number)
+    m = pat.search(season_arc)
+    if not m:
+        return ""
+    n = _re_v23.compile(r"(?m)^#{2,4}[ \t]*\d{1,2}\.").search(season_arc, m.end())
+    return season_arc[m.start():n.start() if n else len(season_arc)].strip()
+
+
+def arc_context_for_episode(season_arc: str, ep_num: int, limit: int = 0) -> str:
+    """시즌 아크를 해당 회 집필에 맞게 싣는다.
+    limit 이내면 전문. 넘으면 시리즈 엔진·시즌 질문 + 직전·해당·다음 회 구간 +
+    Secret Map + Plant-Payoff 맵을 골라 싣는다 (앞에서부터 자르지 않는다)."""
+    season_arc = season_arc or ""
+    limit = limit or CTX_LIMITS["season_arc"]
+    if len(season_arc) <= limit:
+        return season_arc
+    parts = []
+    for num in (1, 2):
+        sec = _arc_numbered_section(season_arc, num)
+        if sec:
+            parts.append(sec)
+    for n in (ep_num - 1, ep_num, ep_num + 1):
+        if n >= 1:
+            sec = _arc_ep_section(season_arc, n)
+            if sec:
+                parts.append(sec)
+    for num in (5, 10):
+        sec = _arc_numbered_section(season_arc, num)
+        if sec:
+            parts.append(sec)
+    if not parts:
+        return clip_text(season_arc, limit)
+    return clip_text("\n\n".join(parts), limit)
+
+
+_BEAT_HEADER_RE = _re_v23.compile(r"(?m)^[#\*\[\s]*(?:Beat[ \t]*(\d)\b|Cold Opening)[^\n]*$")
+
+
+def _plan_beat_headers(episode_plan: str) -> list:
+    heads = []
+    for m in _BEAT_HEADER_RE.finditer(episode_plan or ""):
+        num = int(m.group(1)) if m.group(1) else 0
+        heads.append((m.start(), num))
+    return heads
+
+
+def extract_beat_plan_section(episode_plan: str, beat_num: int) -> str:
+    """씬 플랜에서 해당 비트 구간만 뽑는다. 없으면 빈 문자열."""
+    episode_plan = episode_plan or ""
+    heads = _plan_beat_headers(episode_plan)
+    start = next((pos for pos, n in heads if n == beat_num), -1)
+    if start < 0:
+        return ""
+    ends = [pos for pos, n in heads if pos > start and n != beat_num]
+    end = min(ends) if ends else len(episode_plan)
+    section = episode_plan[start:end]
+    cut = section.find("\n---\n마지막에")
+    return (section[:cut] if cut > 0 else section).strip()
+
+
+_PLAN_DIALOGUE_RE = _re_v23.compile(r"(?m)^[^\n:|#\[\-\*]{1,12}[ \t]:[ \t]\S")
+
+
+def check_season_arc(season_arc: str, num_episodes: int) -> dict:
+    """시즌 아크가 끝까지 쓰였는지 검사한다."""
+    season_arc = season_arc or ""
+    missing_eps = [n for n in range(1, num_episodes + 1) if not _arc_ep_section(season_arc, n)]
+    missing_sections = [k for k in range(4, 13) if not _arc_numbered_section(season_arc, k)]
+    return {
+        "missing_eps": missing_eps,
+        "missing_sections": missing_sections,
+        "ok": not missing_eps and not missing_sections,
+    }
+
+
+def check_episode_plan(episode_plan: str) -> dict:
+    """씬 플랜이 8비트 전부를 담았는지, 대본처럼 쓰이지 않았는지 검사한다."""
+    episode_plan = episode_plan or ""
+    present = {n for _, n in _plan_beat_headers(episode_plan)}
+    missing_beats = [b for b in range(8) if b not in present]
+    scene_nums = [int(n) for n in _re_v23.findall(r"S#\s*(\d+)", episode_plan)]
+    dialogue_lines = len(_PLAN_DIALOGUE_RE.findall(episode_plan))
+    has_footer = ("씬 타입별" in episode_plan) or ("장면화 체크" in episode_plan)
+    return {
+        "missing_beats": missing_beats,
+        "max_scene": max(scene_nums) if scene_nums else 0,
+        "dialogue_lines": dialogue_lines,
+        "has_footer": has_footer,
+        "ok": (not missing_beats) and dialogue_lines <= 12 and has_footer,
+    }
+
+
+# 설계 단계(시즌 아크·시리즈 확장·씬 플랜) 전용 시스템 프롬프트.
+# 집필용 SYSTEM_PROMPT에는 씬 문법·지문·대사 규칙이 들어 있어, 설계 단계에
+# 그대로 쓰면 모델이 설계 대신 대본을 쓴다. 작법 원칙과 설계 지식만 남긴다.
+def build_plan_system_prompt() -> str:
+    head = SYSTEM_PROMPT.split("5단계 서술 구조 (비트 집필 MANDATORY)")[0]
+    head = head.rstrip().rstrip("━").rstrip()
+    tail = ""
+    if "서사동력 (NARRATIVE DRIVE)" in SYSTEM_PROMPT and "\nFORMAT\n" in SYSTEM_PROMPT:
+        tail = SYSTEM_PROMPT.split("서사동력 (NARRATIVE DRIVE)", 1)[1].split("\nFORMAT\n")[0]
+        tail = "서사동력 (NARRATIVE DRIVE)" + tail.rstrip().rstrip("━").rstrip()
+    head = head.replace(
+        "시나리오를 에피소드 단위로 집필합니다.",
+        "시나리오를 에피소드 단위로 설계하고 집필합니다.",
+    )
+    contract = """
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━
+지금은 설계 단계다 — 출력 계약
+━━━━━━━━━━━━━━━━━━━━━━━━━━━
+- 지금 쓰는 것은 설계 문서다. 대본이 아니다. 지문과 대사를 쓰지 않는다.
+- 요청된 출력 형식의 모든 항목을 처음부터 끝까지 빠짐없이 채운다.
+  앞 항목을 길게 쓰느라 뒤 항목을 못 쓰는 일이 없도록, 각 항목은 지정된 분량만 쓴다.
+- 기획 자료에 작가가 적어 둔 사건·순서·대사·소품·숫자는 그대로 따른다.
+  바꾸거나 다른 사건으로 대체하지 않는다. 비어 있는 곳만 채운다.
+- 기획 자료에 '작가 결정 필요'라고 적힌 항목은 임의로 확정하지 않는다.
+  제안이 필요하면 '제안:'이라고 표시한다.
+"""
+    return head + "\n\n" + tail + contract
+
+
+
+# ═══════════════════════════════════════════════════════════
 # OPENING MASTERY — EP1 콜드 오프닝 전용 (Writer Engine v2.2 이식)
 # ═══════════════════════════════════════════════════════════
 
@@ -2327,7 +2602,7 @@ def build_season_arc_prompt(
     gr = _genre_text(genre)
     season_beats = _format_season_beats(num_episodes)
     cliffhangers = _format_cliffhangers()
-    target = EP_SCENE_TARGETS.get(duration, EP_SCENE_TARGETS[50])
+    target = get_scene_target(duration)
 
     # ★ v2.0.4 — 외부 모니터링 피드백 + 쇼러너 노트 주입
     feedback_block = ""
@@ -2461,7 +2736,7 @@ def build_character_expansion_prompt(
 ) -> str:
     """시즌 아크를 분석하여 부족한 캐릭터를 생성한다."""
     gr = _genre_text(genre)
-    char_input = inputs.get("characters", "")[:3000]
+    char_input = clip_text(inputs.get("characters", ""), CTX_LIMITS["characters"])  # ★ v2.3.0
 
     return f"""[TASK] 시리즈 캐릭터 확장
 
@@ -2474,7 +2749,7 @@ def build_character_expansion_prompt(
 {char_input}
 
 [시즌 아크]
-{season_arc[:4000]}
+{clip_text(season_arc, CTX_LIMITS["season_arc"])}
 
 [장르]
 {gr}
@@ -2511,7 +2786,7 @@ def build_episode_character_prompt(
 ) -> str:
     """에피소드별 즉석 인물 생성 — 씬 플랜을 분석하여 해당 에피소드에 필요한 신규 인물을 설계한다."""
     gr = _genre_text(genre)
-    char_input = inputs.get("characters", "")[:2000]
+    char_input = clip_text(inputs.get("characters", ""), CTX_LIMITS["characters"])  # ★ v2.3.0
 
     appearance_types = "\n".join(
         f"  [{t['code']}] {t['name']}: {t['desc']}" for t in CHARACTER_APPEARANCE_TYPES
@@ -2525,15 +2800,15 @@ EP{ep_num}의 씬 플랜을 분석하여, 이 에피소드에서 필요하지만
 {locked_block}
 
 [EP{ep_num} 씬 플랜]
-{episode_plan[:4000]}
+{clip_text(episode_plan, CTX_LIMITS["episode_plan"])}
 
 [시즌 아크 (참조)]
-{season_arc[:2000]}
+{arc_context_for_episode(season_arc, ep_num)}
 
 [기존 메인 캐릭터]
 {char_input}
 
-{f"[기존 확장 캐릭터]{chr(10)}{expanded_characters[:2000]}" if expanded_characters else ""}
+{f"[기존 확장 캐릭터]{chr(10)}{clip_text(expanded_characters, CTX_LIMITS["expanded"])}" if expanded_characters else ""}
 
 [장르]
 {gr}
@@ -2604,8 +2879,8 @@ def build_event_expansion_prompt(
 ) -> str:
     """시즌 아크와 기존 트리트먼트를 대조하여 부족한 사건을 보강한다."""
     gr = _genre_text(genre)
-    structure = inputs.get("structure", "")[:3000]
-    treatment = inputs.get("treatment", "")[:3000]
+    structure = clip_text(inputs.get("structure", ""), CTX_LIMITS["structure"])  # ★ v2.3.0
+    treatment = clip_text(inputs.get("treatment", ""), CTX_LIMITS["treatment"])  # ★ v2.3.0
 
     return f"""[TASK] 시리즈 사건 보강
 
@@ -2615,7 +2890,7 @@ def build_event_expansion_prompt(
 {locked_block}
 
 [시즌 아크]
-{season_arc[:4000]}
+{clip_text(season_arc, CTX_LIMITS["season_arc"])}
 
 [기존 구조]
 {structure or "(없음)"}
@@ -2655,7 +2930,7 @@ def build_extract_elements_prompt(
 {_format_inputs(inputs)}
 
 [시즌 아크]
-{season_arc[:4000]}
+{clip_text(season_arc, CTX_LIMITS["season_arc"])}
 
 [장르]
 {_genre_text(genre)}
@@ -2738,7 +3013,7 @@ def build_episode_plan_prompt(
 ) -> str:
     gr = _genre_text(genre)
     ep_beats = _format_episode_beats()
-    target = EP_SCENE_TARGETS.get(duration, EP_SCENE_TARGETS[50])
+    target = get_scene_target(duration)
 
     continuity = ""
     if prev_episode_plan:
@@ -2793,11 +3068,8 @@ def build_episode_plan_prompt(
     try:
         import re as _re_arc
         # "### EP{n}" 헤더 기준으로 해당 EP 블록만 추출
-        marker = f"### EP{ep_num}"
-        start = season_arc.find(marker)
-        if start >= 0:
-            nxt = season_arc.find(f"### EP{ep_num + 1}", start)
-            ep_arc_section = season_arc[start:nxt if nxt > 0 else start + 2500]
+        # ★ v2.3.0 — 헤더 표기 변형(###/**/공백)에 견디는 추출기로 교체
+        ep_arc_section = _arc_ep_section(season_arc, ep_num)
     except Exception:
         ep_arc_section = ""
 
@@ -2805,7 +3077,7 @@ def build_episode_plan_prompt(
     if ep_arc_section.strip():
         ep_arc_block = (
             f"\n══ ★ EP{ep_num} 시즌 아크 구간 (이 회 전용 — 전문) ══\n"
-            f"{ep_arc_section[:3000]}\n"
+            f"{clip_text(ep_arc_section, 5000)}\n"
         )
 
     # ★ v2.1.0 — 핵심 사건 장면화 강제 블록
@@ -2825,6 +3097,32 @@ def build_episode_plan_prompt(
         f"  대응시켜 누락이 없는지 자가 점검하라.\n"
     )
 
+    # ★ v2.3.0 — 작가가 쓴 해당 회 스토리라인을 최우선 근거로 별도 전달
+    author_storyline = extract_episode_storyline(inputs.get("structure", ""), ep_num)
+    author_storyline_block = ""
+    if author_storyline:
+        author_storyline_block = (
+            f"\n══ ★★ 작가 스토리라인 — EP{ep_num} 전문 (최우선 근거) ══\n"
+            f"{author_storyline}\n\n"
+            f"[작가 스토리라인 준수 규칙]\n"
+            f"- 위 스토리라인에 적힌 사건은 하나도 빠짐없이, 적힌 순서대로 씬에 배치한다.\n"
+            f"- 스토리라인에 따옴표로 적힌 대사와 소품·숫자·장소는 그대로 쓴다.\n"
+            f"- 스토리라인에 없는 사건은 '연결에 꼭 필요한 씬'만 추가한다. 새 사건·새 인물로 방향을 바꾸지 않는다.\n"
+            f"- 시즌 아크와 작가 스토리라인이 어긋나면 작가 스토리라인을 따른다.\n"
+        )
+
+    # ★ v2.3.0 — 씬 플랜은 대본이 아니다 (설계 계약)
+    plan_contract_block = (
+        f"\n[★★ v2.3.0 — 씬 플랜 출력 계약 — 위반 시 실패]\n"
+        f"- 씬 플랜은 설계 문서다. 대본을 쓰지 않는다.\n"
+        f"- 씬 하나는 헤딩 1줄 + 요약 2~3줄이다. 요약에는 '누가 무엇을 하려 하는가 / 무엇이 막는가 / 씬이 끝날 때 무엇이 달라져 있는가'를 쓴다.\n"
+        f"- '인물 : 대사' 형식의 대사 줄을 쓰지 않는다. 지문 문단을 쓰지 않는다.\n"
+        f"  꼭 필요한 대사는 작가 스토리라인에 적힌 대사에 한해, 요약 안에 따옴표로 한 줄만 인용한다.\n"
+        f"- Cold Opening(Beat 0)부터 Beat 7까지 여덟 비트를 전부 쓴다. 앞 비트를 자세히 쓰느라 뒤 비트를 생략하지 않는다.\n"
+        f"- 비트 헤더는 반드시 '[Beat N — 이름]' 형식으로 쓴다 (Cold Opening은 '[Beat 0 — Cold Opening]').\n"
+        f"- 마지막 점검 목록(씬 수, 비트별 구조 유형, Plant/Payoff, 장면화 체크)까지 출력해야 완성이다.\n"
+    )
+
     return f"""아래 시즌 아크와 기획 자료를 바탕으로 **EP{ep_num}의 씬 플랜**을 작성하라.
 
 {LOCKED_SYSTEM_RULES if locked_block else ""}
@@ -2834,8 +3132,9 @@ def build_episode_plan_prompt(
 {_format_inputs(inputs)}
 
 ══ 시즌 아크 ══
-{season_arc[:4000]}
+{arc_context_for_episode(season_arc, ep_num)}
 {ep_arc_block}
+{author_storyline_block}
 ══ 장르 ══
 {gr}
 
@@ -2849,6 +3148,7 @@ def build_episode_plan_prompt(
 ══ EP{ep_num} 씬 플랜 작성 규칙 ══
 
 분량: {duration}분, 씬 수: {target['scenes']}, 비트당: {target['beat_scenes']}
+{plan_contract_block}
 {key_event_block}
 
 [씬 다양성 — 에피소드를 지루하지 않게 채우는 핵심]
@@ -2919,9 +3219,9 @@ EP1~EP8 전체에서 같은 비트 유형이 특정 비트 번호에 고정되�
 **POV 인물**: [이번 회의 주인공]
 **클리프행어 유형**: [유형 + 구체 내용]
 
-[Cold Opening]
+[Beat 0 — Cold Opening]
 S#1. INT./EXT. 장소 — 시간 | [A]/[B]/[C]/[BR]/[CUT] | 인물 | Hook
-  요약 (2~3줄)
+  요약 (2~3줄 — 대사 줄·지문 문단 금지)
 S#2. ...
 
 [Beat 1 — Act 1 Setup]
@@ -2947,7 +3247,7 @@ S#마지막. 장소 — 시간 | [A] | 인물 | ★Punch=클리프행어
 - 비밀 경제 현황: 터진 비밀 / 새로 생긴 비밀 / 유지 중인 비밀
 - ★ A-Story 핵심 사건 장면화 체크: 이 회 시즌 아크 A-Story의 각 사건 → 대응 S#번호 (누락 0건 확인)
 
-한국어, 간결하고 시각적인 시나리오 작가의 언어로."""
+한국어로. 설계 문서의 문장으로 간결하게 쓴다. 대본 문장으로 쓰지 않는다."""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -2966,19 +3266,66 @@ def build_write_episode_beat_prompt(
     season_expression_db: dict = None,  # v2.0 신규
     is_first_beat_of_episode: bool = False,  # ★ v2.0.8 신규
     world_setting: str = "",  # ★ v2.0.9 신규 — 세계관/스케일 주입
+    character_extras: str = "",  # ★ v2.3.0 신규 — 확장 인물·직업팩·시대팩 (바이블과 분리 전달)
 ) -> str:
     gr = _genre_text(genre)
     genre_enforcement = get_genre_enforcement(genre)
     essence_check = get_essence_check(genre)
     beat_info = EPISODE_BEATS[beat_num] if beat_num < len(EPISODE_BEATS) else EPISODE_BEATS[-1]
-    target = EP_SCENE_TARGETS.get(duration, EP_SCENE_TARGETS[50])
+    target = get_scene_target(duration)
 
-    # 캐릭터 바이블 — 매번 전문 (최대 4000자)
-    char_block = character_bible[:4000] if character_bible else "(캐릭터 정보 없음)"
+    # ★ v2.3.0 — 이 비트의 씬 플랜 구간 (인물 선별·집필 범위 지정에 사용)
+    beat_plan_section = extract_beat_plan_section(episode_plan, beat_num)
+    beat_plan_block = ""
+    if beat_plan_section:
+        beat_plan_block = (
+            f"\n[★★ 이번에 집필할 구간 — EP{ep_num} Beat {beat_num} 씬 플랜]\n"
+            f"{beat_plan_section}\n"
+            f"→ 위 구간의 씬만, 적힌 순서대로 집필한다. 다른 비트의 씬을 당겨 쓰지 않는다.\n"
+        )
+
+    # ★ v2.3.0 — 캐릭터 바이블: 글자 수로 자르지 않는다.
+    #   분량 이내면 전문, 넘으면 이 비트에 나오는 인물은 전문 + 나머지는 요약.
+    if character_bible:
+        char_block = select_character_blocks(
+            character_bible, focus_text=beat_plan_section or episode_plan
+        )
+        if character_extras and character_extras.strip():
+            char_block += "\n\n" + clip_text(character_extras.strip(), CTX_LIMITS["expanded"])
+    else:
+        char_block = "(캐릭터 정보 없음)"
     # 톤 — 매번 포함
-    tone_block = inputs.get("tone", "")[:1500]
-    # 트리트먼트
-    treat_block = inputs.get("treatment", "")[:3000]
+    tone_block = clip_text(inputs.get("tone", ""), CTX_LIMITS["tone"])
+    # 트리트먼트 — 해당 회 줄이 있으면 그것을 앞에 세운다
+    _ep_treat = extract_episode_treatment(inputs.get("treatment", ""), ep_num)
+    treat_block = clip_text(inputs.get("treatment", ""), CTX_LIMITS["treatment"])
+    if _ep_treat:
+        treat_block = f"[이 회(EP{ep_num}) 트리트먼트]\n{_ep_treat}\n\n[전체]\n{treat_block}"
+
+    # ★ v2.3.0 — 작가가 쓴 해당 회 스토리라인 (구조 칸에서 추출)
+    author_storyline = extract_episode_storyline(inputs.get("structure", ""), ep_num)
+    author_storyline_block = ""
+    if author_storyline:
+        author_storyline_block = (
+            f"\n[★★ 작가 스토리라인 — EP{ep_num} 전문 (사건·순서·대사·소품의 근거)]\n"
+            f"{author_storyline}\n"
+            f"→ 이 비트에 해당하는 사건은 위에 적힌 대로 쓴다. 따옴표 안의 대사, 소품, 숫자, 장소를 바꾸지 않는다.\n"
+            f"→ 다른 비트에 속하는 사건을 이 비트에서 미리 쓰지 않는다.\n"
+        )
+
+    # ★ v2.3.0 — 기준 원고 (작가가 직접 쓴 문장). 규칙보다 실제 문장이 기준이다.
+    style_reference = (inputs.get("style_reference", "") or "").strip()
+    style_block = ""
+    if style_reference:
+        style_block = (
+            f"\n[★★ 기준 원고 — 작가가 직접 쓴 문장. 이 작품의 문장은 이 수준·이 호흡이다.]\n"
+            f"{clip_text(style_reference, CTX_LIMITS['style_reference'])}\n\n"
+            f"[기준 원고 사용 규칙]\n"
+            f"- 문장 길이, 대사 길이, 말을 끊는 지점, 어휘의 온도를 이 원고에 맞춘다.\n"
+            f"- 이 원고에 있는 문장을 그대로 옮겨 쓰지 않는다. 같은 장면을 쓰게 될 때만 대사를 그대로 쓴다.\n"
+            f"- 이 원고에 없는 수사(비유, 감정 설명, 멋 부린 맺음 문장)를 덧붙이지 않는다.\n"
+            f"- 기준 원고가 산문(기획안 문장)이면 서식은 따르지 않는다. 서식은 한국 표준 시나리오 서식이다.\n"
+        )
 
     # 직전 비트 연속성
     # ★ v2.0.8 — EP 첫 비트일 때는 prev_beat_text가 이전 EP 마지막 비트라는 점을 명시
@@ -3176,7 +3523,7 @@ def build_write_episode_beat_prompt(
     if world_setting and world_setting.strip():
         world_block = f"""
 [🌐 세계관 — 스케일·규칙·권력구조 — 반드시 반영. 누락 시 실패.]
-{world_setting[:2500]}
+{clip_text(world_setting, CTX_LIMITS["world"])}
 
 [세계관 스케일 강제 규칙]
 1. 이 비트의 사건은 더 큰 네트워크의 일부다. 로컬 장면이라도 그 너머의
@@ -3223,12 +3570,12 @@ def build_write_episode_beat_prompt(
 {cold_open_block}
 {cliff_block}
 
-[시즌 아크 (요약)]
-{season_arc[:2500]}
-
-[EP{ep_num} 씬 플랜 — 이 비트의 씬을 찾아 정확히 따르라]
+[시즌 아크 — 이 회 중심]
+{arc_context_for_episode(season_arc, ep_num)}
+{author_storyline_block}
+[EP{ep_num} 씬 플랜 전체 — 앞뒤 비트의 흐름 참조용]
 {episode_plan}
-
+{beat_plan_block}
 [캐릭터 바이블 — 각 인물의 말투·리듬·태도를 반드시 반영]
 {char_block}
 
@@ -3240,13 +3587,13 @@ def build_write_episode_beat_prompt(
 - relationship_attitudes(관계별 태도): 대화 상대에 따라 태도가 달라져야 한다.
 - arc_detail: 현재 에피소드가 시즌 아크의 어느 지점인지 확인하고, 인물 상태를 맞춰라.
 
-[세계관]
-{inputs.get('world', '')[:1500] or '(씬 플랜 참조)'}
+{"" if world_block else "[세계관]" + chr(10) + (clip_text(inputs.get('world', ''), CTX_LIMITS['world']) or '(씬 플랜 참조)')}
 
 [트리트먼트 참조]
 {treat_block}
 
 {f"[톤 문서]{chr(10)}{tone_block}" if tone_block else ""}
+{style_block}
 {prev_block}
 {scene_continuation_block}
 {prev_actions_block}
@@ -3450,7 +3797,7 @@ def build_rewrite_prompt(
     locked_block: str = "",
 ) -> str:
     gr = _genre_text(genre)
-    char_block = character_bible[:3000] if character_bible else ""
+    char_block = select_character_blocks(character_bible, focus_text=beat_text) if character_bible else ""  # ★ v2.3.0
     user_inst = instruction.strip() if instruction else "극적 힘, 서브텍스트, 캐릭터 보이스, 장르 효능, Hook & Punch, 클리프행어를 강화하라."
 
     return f"""
@@ -3512,7 +3859,7 @@ def build_structural_rewrite_prompt(
     genre_enforcement = get_genre_enforcement(genre)
     essence_check = get_essence_check(genre)
     beat_info = EPISODE_BEATS[beat_num] if beat_num < len(EPISODE_BEATS) else EPISODE_BEATS[-1]
-    char_block = character_bible[:4000] if character_bible else ""
+    char_block = select_character_blocks(character_bible, focus_text=beat_text) if character_bible else ""  # ★ v2.3.0
 
     notes_block = ""
     if producer_notes:
@@ -3561,11 +3908,11 @@ def build_structural_rewrite_prompt(
 [장르]
 {gr}
 
-[시즌 아크 (요약)]
-{season_arc[:2000]}
+[시즌 아크 — 이 회 중심]
+{arc_context_for_episode(season_arc, ep_num)}
 
 [EP{ep_num} 씬 플랜]
-{episode_plan[:3000]}
+{clip_text(episode_plan, CTX_LIMITS["episode_plan"])}
 
 {f"[캐릭터 바이블]{chr(10)}{char_block}" if char_block else ""}
 
@@ -3848,3 +4195,7 @@ JSON_OUTPUT_RULES = """
 8. ```json 펜스로 감싸지 말 것.
 9. 출력 시작 "{" / 출력 끝 "}".
 """.strip()
+
+
+# ★ v2.3.0 — 설계 단계 전용 시스템 프롬프트 (SYSTEM_PROMPT에서 파생)
+PLAN_SYSTEM_PROMPT = build_plan_system_prompt()
