@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.1 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.2 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -312,6 +312,15 @@
   [패치 AD] stream_response가 받는 즉시 출력을 세션(_inflight)에 보관한다.
         실행이 끊기면 화면 상단에 '이어서 완성 / 버리기'가 뜨고,
         이어서 완성하면 끊긴 지점부터 다시 받아 원래 자리에 저장한다.
+
+★ v2.3.2 (2026-12-02) — 생성을 화면과 분리 (서버 측 작업)
+  실측: v2.3.1 배포 후 재시도에서도 약 10분 시점에 브라우저 연결이 끊기며
+        세션 전체가 초기화됐다 (서버 로그에 오류 없음). 세션에 보관한
+        출력도 세션과 함께 사라졌다. 세션 보관으로는 막을 수 없다.
+  [패치 AE] jobs.py 신설. API 호출을 백그라운드 스레드에서 끝까지 돌리고
+        화면은 진행 상황을 들여다보기만 한다. 작업 ID를 주소(?job=ID)에 남겨,
+        화면이 끊기거나 새로 고쳐져도 같은 주소로 다시 붙으면
+        그때의 작업 상태(스냅샷)와 결과를 되찾는다. v2.3.1의 _inflight는 제거.
 """
 
 import streamlit as st
@@ -322,6 +331,8 @@ import re
 import json
 import time
 from datetime import datetime
+
+import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 
 from profession_pack import build_multi_profession_block, detect_profession_category
 from period_pack import build_period_block_auto
@@ -371,7 +382,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.1"
+ENGINE_VERSION = "v2.3.2"
 ENGINE_BUILD_DATE = "2026-12-02"
 
 
@@ -1698,8 +1709,7 @@ MAX_TOKENS_EXPAND = 16000
 MAX_TOKENS_PLAN = 16000
 MAX_TOKENS_BEAT = 16000
 MAX_TOKENS_REWRITE = 16000
-MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
-MAX_RETRIES = 2         # 연결 끊김·과부하 재시도 최대 횟수
+# 이어쓰기·재시도 횟수는 jobs.py에서 관리한다 (MAX_CONTINUATIONS / MAX_RETRIES).
 
 
 def _write_model() -> str:
@@ -1729,36 +1739,54 @@ def get_client():
     return anthropic.Anthropic(api_key=api_key)
 
 
-_CONTINUE_INSTRUCTION = (
-    "직전 출력이 분량 한도에서 끊겼다. 끊긴 지점 바로 다음 글자부터 이어서 쓴다. "
-    "이미 쓴 내용을 반복하지 않는다. 인사말·설명·머리말 없이 본문만 쓴다. "
-    "남은 항목을 끝까지 완성한다."
-)
-_RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
+# ★ v2.3.2 — 백업·스냅샷 대상 키 (단일 소스. 파일 아래쪽 백업 기능도 이 목록을 쓴다)
+_BACKUP_KEYS = [
+    "inputs", "num_episodes", "duration", "genre",
+    "season_arc", "story_elements",
+    "expanded_characters", "expanded_events",
+    "episode_plans", "episode_beats",
+    "beat_structure_types", "episode_summaries",
+    "ep_characters",
+    "locked_items", "open_items",
+    "producer_notes_write",
+    "season_expression_db",  # v2.0
+    "monitoring_feedback",   # v2.0.4
+    "showrunner_notes",      # v2.0.4
+    "expression_exemptions", # ★ v2.2.1 — 작품별 면제 문구
+    "usage_log",             # ★ v2.3.0 — 호출별 토큰 사용량
+]
+_INT_KEYED = ("episode_plans", "ep_characters")
 
 
-def _is_retryable_error(exc: Exception) -> bool:
-    """연결 끊김·시간 초과·과부하처럼 다시 시도하면 되는 오류인지 판별."""
-    if isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError)):
-        return True
-    if isinstance(exc, anthropic.APIStatusError):
-        return getattr(exc, "status_code", 0) in _RETRYABLE_STATUS
-    # 스트리밍 도중 끊기면 httpx 예외가 그대로 올라온다 (RemoteProtocolError 등)
-    # SDK 버전에 따라 httpx / httpx2 / httpcore 중 하나다.
-    return type(exc).__module__.split(".")[0].startswith(("httpx", "httpcore"))
+def _snapshot_session() -> dict:
+    """현재 작업 상태를 통째로 복사한다 (생성 도중 세션이 사라져도 되찾기 위함)."""
+    snap = {}
+    for k in _BACKUP_KEYS:
+        v = st.session_state.get(k)
+        try:
+            snap[k] = json.loads(json.dumps(v, ensure_ascii=False))
+        except (TypeError, ValueError):
+            snap[k] = v
+    return snap
 
 
-def _join_continuation(prev: str, nxt: str) -> str:
-    """이어쓰기 결과를 붙인다. 모델이 끊긴 지점 앞부분을 다시 쓴 경우 겹친 만큼 덜어낸다."""
-    if not prev:
-        return nxt
-    if not nxt:
-        return prev
-    max_k = min(200, len(prev), len(nxt))
-    for k in range(max_k, 7, -1):
-        if prev.endswith(nxt[:k]):
-            return prev + nxt[k:]
-    return prev + nxt
+def _restore_snapshot(snap: dict):
+    """스냅샷을 세션에 되돌린다. 위젯이 그려지기 전에만 호출한다
+    (위젯 key를 직접 넣으므로)."""
+    for k in _BACKUP_KEYS:
+        if k not in snap or snap[k] is None:
+            continue
+        v = snap[k]
+        if k in _INT_KEYED and isinstance(v, dict):
+            v = {int(a): b for a, b in v.items()}
+        st.session_state[k] = v
+    for ik, iv in (st.session_state.get("inputs") or {}).items():
+        st.session_state[f"input_{ik}"] = iv or ""
+    st.session_state["locked_input"] = "\n".join(st.session_state.get("locked_items") or [])
+    st.session_state["open_input"] = "\n".join(st.session_state.get("open_items") or [])
+    st.session_state["expression_exemptions_input"] = "\n".join(
+        st.session_state.get("expression_exemptions") or []
+    )
 
 
 def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
@@ -1779,7 +1807,7 @@ def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations:
 
 
 def _store_generation(target, text: str):
-    """★ v2.3.1 — 생성 결과를 target이 가리키는 세션 자리에 넣는다.
+    """생성 결과를 target이 가리키는 세션 자리에 넣는다.
     target 예: ["season_arc"], ["episode_plans", 3], ["episode_beats", "1_0"]."""
     if not target:
         return
@@ -1793,101 +1821,75 @@ def _store_generation(target, text: str):
     st.session_state[target[0]] = slot
 
 
+def _set_job_param(job_id: str):
+    """작업 ID를 주소에 남기거나 지운다. 새로 고침 후 다시 붙는 열쇠다."""
+    try:
+        if job_id:
+            st.query_params["job"] = job_id
+        elif "job" in st.query_params:
+            del st.query_params["job"]
+    except Exception:
+        pass
+
+
+def _clear_job(job: dict):
+    _jobs.JOBS.pop(job.get("id"), None)
+    st.session_state.pop("_job_id", None)
+    _set_job_param("")
+
+
+def _collect_job(job: dict) -> str:
+    """끝난 작업의 결과를 세션에 넣고 작업을 정리한다."""
+    full = job.get("text") or ""
+    if job.get("error") and not full.strip():
+        err = job.get("error")
+        _clear_job(job)
+        raise RuntimeError("생성에 실패했습니다 — " + str(err))
+    _store_generation(job.get("target"), full)
+    _log_usage(
+        job.get("label", ""), job.get("model", ""),
+        job.get("in", 0), job.get("out", 0), job.get("cont", 0), job.get("stop", ""),
+    )
+    st.session_state["_last_call"] = {
+        "label": job.get("label", ""), "stop": job.get("stop", ""),
+        "cont": job.get("cont", 0), "error": job.get("error", ""),
+    }
+    _clear_job(job)
+    return full
+
+
+def _await_job(job: dict) -> str:
+    """작업이 끝날 때까지 진행 상황을 화면에 보여 준다.
+    화면이 끊겨도 작업은 서버에서 계속된다."""
+    placeholder = st.empty()
+    while not job.get("done"):
+        placeholder.markdown(job.get("text") or "")
+        time.sleep(0.5)
+    placeholder.markdown(job.get("text") or "")
+    return _collect_job(job)
+
+
 def stream_response(system: str, user_prompt: str, max_tokens: int, model: str = "", label: str = "",
                     target=None, resume_text: str = ""):
     """Claude API 스트리밍 호출. model 미지정 시 집필 모델 사용.
 
-    ★ v2.3.0
-    - 출력이 max_tokens에서 끊기면 받은 부분을 살려 자동으로 이어 쓴다.
-    - 스트리밍 연결이 끊기거나 서버가 과부하면 다시 시도한다.
-      이미 받은 부분이 있으면 버리지 않고 거기서부터 이어 쓴다.
-    - 입력·출력 토큰을 usage_log에 누적한다.
+    ★ v2.3.2 — 호출은 jobs.py의 백그라운드 스레드에서 끝까지 진행된다.
+      - 출력이 max_tokens에서 끊기면 자동으로 이어 쓴다 (jobs.MAX_CONTINUATIONS).
+      - 연결 끊김·과부하는 받은 부분을 살려 다시 시도한다 (jobs.MAX_RETRIES).
+      - 화면이 끊기거나 새로 고쳐져도 작업은 계속되고, 주소의 ?job=ID로
+        다시 붙으면 결과와 작업 상태를 되찾는다.
+      - 완성본은 target이 가리키는 자리에 저장하고, 토큰을 usage_log에 누적한다.
     """
     use_model = model or _write_model()
     client = get_client()
-    placeholder = st.empty()
-    base_messages = [{"role": "user", "content": user_prompt}]
-    messages = list(base_messages)
-    full = resume_text or ""
-    if full:
-        # ★ v2.3.1 — 끊긴 출력을 이어받아 시작한다
-        messages = base_messages + [
-            {"role": "assistant", "content": full},
-            {"role": "user", "content": _CONTINUE_INSTRUCTION},
-        ]
-        placeholder.markdown(full)
-    # ★ v2.3.1 — 받는 즉시 세션에 보관 (실행이 끊겨도 받은 분량을 잃지 않는다)
-    inflight = {
-        "label": label, "target": list(target) if target else None,
-        "system": system, "prompt": user_prompt,
-        "max_tokens": max_tokens, "model": use_model,
-        "text": full, "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-    }
-    st.session_state["_inflight"] = inflight
-    continuations = 0
-    retries = 0
-    in_tok = 0
-    out_tok = 0
-    stop_reason = ""
-
-    while True:
-        chunk = []
-        try:
-            with client.messages.stream(
-                model=use_model,
-                max_tokens=max_tokens,
-                system=system,
-                messages=messages,
-            ) as stream:
-                for text in stream.text_stream:
-                    chunk.append(text)
-                    inflight["text"] = full + "".join(chunk)
-                    placeholder.markdown(inflight["text"])
-                final = stream.get_final_message()
-            stop_reason = getattr(final, "stop_reason", "") or ""
-            usage = getattr(final, "usage", None)
-            if usage is not None:
-                in_tok += getattr(usage, "input_tokens", 0) or 0
-                out_tok += getattr(usage, "output_tokens", 0) or 0
-        except Exception as exc:
-            if not _is_retryable_error(exc):
-                raise
-            part = "".join(chunk)
-            retries += 1
-            if len(part) >= 300:
-                full = _join_continuation(full, part)
-            if retries > MAX_RETRIES:
-                if full:
-                    stop_reason = "connection_error"
-                    break
-                raise
-            time.sleep(2 * retries)
-            if full:
-                messages = base_messages + [
-                    {"role": "assistant", "content": full},
-                    {"role": "user", "content": _CONTINUE_INSTRUCTION},
-                ]
-            continue
-
-        full = _join_continuation(full, "".join(chunk))
-        if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS and full:
-            continuations += 1
-            messages = base_messages + [
-                {"role": "assistant", "content": full},
-                {"role": "user", "content": _CONTINUE_INSTRUCTION},
-            ]
-            continue
-        break
-
-    placeholder.markdown(full)
-    # ★ v2.3.1 — 완성본을 먼저 원래 자리에 넣고, 보관분을 지운다
-    _store_generation(target, full)
-    st.session_state.pop("_inflight", None)
-    _log_usage(label, use_model, in_tok, out_tok, continuations, stop_reason)
-    st.session_state["_last_call"] = {
-        "label": label, "stop": stop_reason, "cont": continuations,
-    }
-    return full
+    _jobs.purge_old()
+    job = _jobs.start_job(
+        client, system, user_prompt, max_tokens, use_model,
+        label=label, target=target, snapshot=_snapshot_session(), resume_text=resume_text,
+    )
+    st.session_state["_job_id"] = job["id"]
+    _set_job_param(job["id"])
+    return _await_job(job)
 
 
 # ──────────────────────────────────────────────
@@ -1942,37 +1944,33 @@ if _pending_sync:
         st.session_state[_wk] = _wv
 
 
-# ★ v2.3.1 — 끊긴 생성 복구
-_inf = st.session_state.get("_inflight")
-if isinstance(_inf, dict) and (_inf.get("text") or "").strip():
-    _inf_label = _inf.get("label") or "생성"
-    _inf_len = len(_inf.get("text") or "")
-    st.warning(
-        f"직전 생성이 완성되기 전에 끊겼습니다 — {_inf_label} · 받은 분량 {_inf_len:,}자 (보관 중)"
-    )
-    _inf_c1, _inf_c2 = st.columns(2)
-    with _inf_c1:
-        _inf_resume = st.button(
-            "▶️ 끊긴 지점부터 이어서 완성", key="inflight_resume",
-            type="primary", use_container_width=True,
-            disabled=not _inf.get("target"),
+# ★ v2.3.2 — 진행 중이거나 끝난 생성 작업에 다시 붙는다.
+# 같은 세션에서 화면만 재실행된 경우(_job_id)와, 새로 고침으로 세션이
+# 새로 생긴 경우(주소의 ?job=ID) 모두 여기서 받는다.
+_rec_id = st.session_state.get("_job_id") or st.query_params.get("job")
+if _rec_id:
+    _rec_job = _jobs.JOBS.get(_rec_id)
+    if _rec_job is None:
+        # 서버가 재시작되어 작업이 사라졌다
+        st.session_state.pop("_job_id", None)
+        _set_job_param("")
+    else:
+        if st.session_state.get("_job_id") != _rec_id:
+            # 새 세션 — 생성 시작 시점의 작업 상태를 먼저 되돌린다
+            _restore_snapshot(_rec_job.get("snapshot") or {})
+            st.session_state["_job_id"] = _rec_id
+        _rec_label = _rec_job.get("label") or "생성"
+        st.info(
+            f"{_rec_label} — 서버에서 생성이 계속 진행되고 있습니다. "
+            "이 화면이 끊기거나 새로 고쳐져도 결과는 사라지지 않습니다."
         )
-    with _inf_c2:
-        _inf_discard = st.button("🗑️ 보관분 버리기", key="inflight_discard", use_container_width=True)
-    with st.expander("보관된 출력 보기", expanded=False):
-        st.text((_inf.get("text") or "")[-3000:])
-    if _inf_discard:
-        st.session_state.pop("_inflight", None)
-        st.rerun()
-    if _inf_resume:
-        with st.spinner(f"{_inf_label} — 이어서 완성하고 있습니다..."):
-            stream_response(
-                _inf.get("system", ""), _inf.get("prompt", ""),
-                int(_inf.get("max_tokens") or MAX_TOKENS_BEAT),
-                model=_inf.get("model", ""), label=_inf_label,
-                target=_inf.get("target"), resume_text=_inf.get("text", ""),
-            )
-        st.rerun()
+        try:
+            with st.spinner(f"{_rec_label} 결과를 받고 있습니다..."):
+                _await_job(_rec_job)
+        except RuntimeError as _rec_err:
+            st.error(str(_rec_err))
+        else:
+            st.rerun()
 
 
 # ★ v2.3.0 — 사이드바: 모델 선택 + 사용량
@@ -4557,21 +4555,7 @@ if has_any_beats:
 # ══════════════════════════════════════════════
 
 # 백업 대상 키
-_BACKUP_KEYS = [
-    "inputs", "num_episodes", "duration", "genre",
-    "season_arc", "story_elements",
-    "expanded_characters", "expanded_events",
-    "episode_plans", "episode_beats",
-    "beat_structure_types", "episode_summaries",
-    "ep_characters",
-    "locked_items", "open_items",
-    "producer_notes_write",
-    "season_expression_db",  # v2.0
-    "monitoring_feedback",   # v2.0.4
-    "showrunner_notes",      # v2.0.4
-    "expression_exemptions", # ★ v2.2.1 — 작품별 면제 문구
-    "usage_log",             # ★ v2.3.0 — 호출별 토큰 사용량
-]
+# ★ v2.3.2 — _BACKUP_KEYS는 파일 위쪽(stream_response 앞)에서 정의한다.
 
 
 def _export_session_backup() -> bytes:

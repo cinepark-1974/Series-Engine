@@ -1,0 +1,156 @@
+# ─────────────────────────────────────────────────────────────
+# BLUE JEANS SERIES ENGINE — jobs.py
+# ★ v2.3.2 — 생성 작업 서버 측 실행기
+#
+# 원인: Streamlit은 브라우저 연결이 끊기거나 화면이 새로 고쳐지면 실행 중이던
+#       스크립트를 버린다. 시즌 아크처럼 10분 넘게 걸리는 생성은 그 사이에
+#       세션이 초기화되어, 비용만 쓰고 결과를 잃었다 (2026-12-02 실측 2회).
+# 해결: API 호출을 화면과 분리된 스레드에서 끝까지 돌린다. 화면은 진행 상황을
+#       들여다보기만 한다. 화면이 끊겨도 작업은 계속되고, 주소의 ?job=ID로
+#       다시 붙으면 결과와 그때의 작업 상태(스냅샷)를 되찾는다.
+#
+# 이 모듈은 Streamlit을 쓰지 않는다. 프로세스가 살아 있는 동안 JOBS가 유지된다.
+# ─────────────────────────────────────────────────────────────
+import threading
+import time
+import uuid
+from datetime import datetime
+
+JOBS = {}
+
+MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
+MAX_RETRIES = 2         # 연결 끊김·과부하 재시도 최대 횟수
+RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
+CONTINUE_INSTRUCTION = (
+    "직전 출력이 분량 한도에서 끊겼다. 끊긴 지점 바로 다음 글자부터 이어서 쓴다. "
+    "이미 쓴 내용을 반복하지 않는다. 인사말·설명·머리말 없이 본문만 쓴다. "
+    "남은 항목을 끝까지 완성한다."
+)
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """연결 끊김·시간 초과·과부하처럼 다시 시도하면 되는 오류인지 판별."""
+    try:
+        import anthropic
+        if isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError)):
+            return True
+        if isinstance(exc, anthropic.APIStatusError):
+            return getattr(exc, "status_code", 0) in RETRYABLE_STATUS
+    except Exception:
+        pass
+    # 스트리밍 도중 끊기면 HTTP 라이브러리 예외가 그대로 올라온다.
+    # SDK 버전에 따라 httpx / httpx2 / httpcore 중 하나다.
+    return type(exc).__module__.split(".")[0].startswith(("httpx", "httpcore"))
+
+
+def join_continuation(prev: str, nxt: str) -> str:
+    """이어쓰기 결과를 붙인다. 모델이 끊긴 지점 앞부분을 다시 쓴 경우 겹친 만큼 덜어낸다."""
+    if not prev:
+        return nxt
+    if not nxt:
+        return prev
+    max_k = min(200, len(prev), len(nxt))
+    for k in range(max_k, 7, -1):
+        if prev.endswith(nxt[:k]):
+            return prev + nxt[k:]
+    return prev + nxt
+
+
+def purge_old(max_age_sec: int = 6 * 3600):
+    """오래된 작업을 지운다 (찾아가지 않은 결과가 메모리에 쌓이지 않도록)."""
+    now = time.time()
+    for jid in [j for j, v in list(JOBS.items()) if now - v.get("started", now) > max_age_sec]:
+        JOBS.pop(jid, None)
+
+
+def _continuation_messages(prompt: str, full: str) -> list:
+    return [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": full},
+        {"role": "user", "content": CONTINUE_INSTRUCTION},
+    ]
+
+
+def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: str):
+    full = job["text"]
+    messages = _continuation_messages(prompt, full) if full else [{"role": "user", "content": prompt}]
+    continuations = 0
+    retries = 0
+    try:
+        while True:
+            chunk = []
+            stop_reason = ""
+            try:
+                with client.messages.stream(
+                    model=model, max_tokens=max_tokens, system=system, messages=messages,
+                ) as stream:
+                    for text in stream.text_stream:
+                        chunk.append(text)
+                        job["text"] = full + "".join(chunk)
+                    final = stream.get_final_message()
+                stop_reason = getattr(final, "stop_reason", "") or ""
+                usage = getattr(final, "usage", None)
+                if usage is not None:
+                    job["in"] += getattr(usage, "input_tokens", 0) or 0
+                    job["out"] += getattr(usage, "output_tokens", 0) or 0
+            except Exception as exc:
+                if not is_retryable_error(exc):
+                    raise
+                part = "".join(chunk)
+                retries += 1
+                if len(part) >= 300:
+                    full = join_continuation(full, part)
+                    job["text"] = full
+                if retries > MAX_RETRIES:
+                    if full:
+                        job["stop"] = "connection_error"
+                        break
+                    raise
+                time.sleep(2 * retries)
+                if full:
+                    messages = _continuation_messages(prompt, full)
+                continue
+
+            full = join_continuation(full, "".join(chunk))
+            job["text"] = full
+            job["stop"] = stop_reason
+            if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS and full:
+                continuations += 1
+                job["cont"] = continuations
+                messages = _continuation_messages(prompt, full)
+                continue
+            break
+    except BaseException as exc:  # 스레드 안의 모든 실패를 작업에 기록한다
+        job["error"] = "%s: %s" % (type(exc).__name__, exc)
+        if not job.get("stop"):
+            job["stop"] = "error"
+    finally:
+        job["finished"] = time.time()
+        job["done"] = True
+
+
+def start_job(client, system: str, prompt: str, max_tokens: int, model: str,
+              label: str = "", target=None, snapshot=None, resume_text: str = "") -> dict:
+    """생성 작업을 백그라운드 스레드로 시작하고 작업 객체를 돌려준다."""
+    job = {
+        "id": uuid.uuid4().hex,
+        "label": label,
+        "target": list(target) if target else None,
+        "snapshot": snapshot,
+        "model": model,
+        "text": resume_text or "",
+        "done": False,
+        "error": "",
+        "stop": "",
+        "cont": 0,
+        "in": 0,
+        "out": 0,
+        "started": time.time(),
+        "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    JOBS[job["id"]] = job
+    thread = threading.Thread(
+        target=_run, args=(client, job, system, prompt, max_tokens, model), daemon=True,
+    )
+    thread.start()
+    return job
