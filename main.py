@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.0 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.1 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -304,6 +304,14 @@
   [패치 AC] 모델 선택 + 사용량 표시
     · 사이드바에서 집필·구조 모델 선택 (기본값은 기존 모델 유지).
     · 호출별 입력·출력 토큰과 추정 비용 누적 표시. 백업 JSON에 usage_log 저장.
+
+★ v2.3.1 (2026-12-02) — 진행 중 출력 보관
+  실측: 배포 직후 「왕게임」 r17 시즌 아크를 실제 생성하던 중, 10분을 넘긴
+        시점에 화면이 재실행되면서 받던 출력이 저장되지 않고 사라졌다.
+        Streamlit은 실행 도중 재실행이 걸리면 진행 중이던 스크립트를 버린다.
+  [패치 AD] stream_response가 받는 즉시 출력을 세션(_inflight)에 보관한다.
+        실행이 끊기면 화면 상단에 '이어서 완성 / 버리기'가 뜨고,
+        이어서 완성하면 끊긴 지점부터 다시 받아 원래 자리에 저장한다.
 """
 
 import streamlit as st
@@ -363,7 +371,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.0"
+ENGINE_VERSION = "v2.3.1"
 ENGINE_BUILD_DATE = "2026-12-02"
 
 
@@ -1770,7 +1778,23 @@ def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations:
     st.session_state["usage_log"] = log[-600:]
 
 
-def stream_response(system: str, user_prompt: str, max_tokens: int, model: str = "", label: str = ""):
+def _store_generation(target, text: str):
+    """★ v2.3.1 — 생성 결과를 target이 가리키는 세션 자리에 넣는다.
+    target 예: ["season_arc"], ["episode_plans", 3], ["episode_beats", "1_0"]."""
+    if not target:
+        return
+    if len(target) == 1:
+        st.session_state[target[0]] = text
+        return
+    slot = st.session_state.get(target[0])
+    if not isinstance(slot, dict):
+        slot = {}
+    slot[target[1]] = text
+    st.session_state[target[0]] = slot
+
+
+def stream_response(system: str, user_prompt: str, max_tokens: int, model: str = "", label: str = "",
+                    target=None, resume_text: str = ""):
     """Claude API 스트리밍 호출. model 미지정 시 집필 모델 사용.
 
     ★ v2.3.0
@@ -1784,7 +1808,22 @@ def stream_response(system: str, user_prompt: str, max_tokens: int, model: str =
     placeholder = st.empty()
     base_messages = [{"role": "user", "content": user_prompt}]
     messages = list(base_messages)
-    full = ""
+    full = resume_text or ""
+    if full:
+        # ★ v2.3.1 — 끊긴 출력을 이어받아 시작한다
+        messages = base_messages + [
+            {"role": "assistant", "content": full},
+            {"role": "user", "content": _CONTINUE_INSTRUCTION},
+        ]
+        placeholder.markdown(full)
+    # ★ v2.3.1 — 받는 즉시 세션에 보관 (실행이 끊겨도 받은 분량을 잃지 않는다)
+    inflight = {
+        "label": label, "target": list(target) if target else None,
+        "system": system, "prompt": user_prompt,
+        "max_tokens": max_tokens, "model": use_model,
+        "text": full, "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    st.session_state["_inflight"] = inflight
     continuations = 0
     retries = 0
     in_tok = 0
@@ -1802,7 +1841,8 @@ def stream_response(system: str, user_prompt: str, max_tokens: int, model: str =
             ) as stream:
                 for text in stream.text_stream:
                     chunk.append(text)
-                    placeholder.markdown(full + "".join(chunk))
+                    inflight["text"] = full + "".join(chunk)
+                    placeholder.markdown(inflight["text"])
                 final = stream.get_final_message()
             stop_reason = getattr(final, "stop_reason", "") or ""
             usage = getattr(final, "usage", None)
@@ -1840,6 +1880,9 @@ def stream_response(system: str, user_prompt: str, max_tokens: int, model: str =
         break
 
     placeholder.markdown(full)
+    # ★ v2.3.1 — 완성본을 먼저 원래 자리에 넣고, 보관분을 지운다
+    _store_generation(target, full)
+    st.session_state.pop("_inflight", None)
     _log_usage(label, use_model, in_tok, out_tok, continuations, stop_reason)
     st.session_state["_last_call"] = {
         "label": label, "stop": stop_reason, "cont": continuations,
@@ -1897,6 +1940,39 @@ _pending_sync = st.session_state.pop("_pending_widget_sync", None)
 if _pending_sync:
     for _wk, _wv in _pending_sync.items():
         st.session_state[_wk] = _wv
+
+
+# ★ v2.3.1 — 끊긴 생성 복구
+_inf = st.session_state.get("_inflight")
+if isinstance(_inf, dict) and (_inf.get("text") or "").strip():
+    _inf_label = _inf.get("label") or "생성"
+    _inf_len = len(_inf.get("text") or "")
+    st.warning(
+        f"직전 생성이 완성되기 전에 끊겼습니다 — {_inf_label} · 받은 분량 {_inf_len:,}자 (보관 중)"
+    )
+    _inf_c1, _inf_c2 = st.columns(2)
+    with _inf_c1:
+        _inf_resume = st.button(
+            "▶️ 끊긴 지점부터 이어서 완성", key="inflight_resume",
+            type="primary", use_container_width=True,
+            disabled=not _inf.get("target"),
+        )
+    with _inf_c2:
+        _inf_discard = st.button("🗑️ 보관분 버리기", key="inflight_discard", use_container_width=True)
+    with st.expander("보관된 출력 보기", expanded=False):
+        st.text((_inf.get("text") or "")[-3000:])
+    if _inf_discard:
+        st.session_state.pop("_inflight", None)
+        st.rerun()
+    if _inf_resume:
+        with st.spinner(f"{_inf_label} — 이어서 완성하고 있습니다..."):
+            stream_response(
+                _inf.get("system", ""), _inf.get("prompt", ""),
+                int(_inf.get("max_tokens") or MAX_TOKENS_BEAT),
+                model=_inf.get("model", ""), label=_inf_label,
+                target=_inf.get("target"), resume_text=_inf.get("text", ""),
+            )
+        st.rerun()
 
 
 # ★ v2.3.0 — 사이드바: 모델 선택 + 사용량
@@ -3803,7 +3879,7 @@ else:
             showrunner_notes=st.session_state.get("showrunner_notes", ""),
         )
         with st.spinner("시즌 아크를 설계하고 있습니다..."):
-            result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=_plan_model(), label="시즌 아크")
+            result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_ARC, model=_plan_model(), label="시즌 아크", target=["season_arc"])
         st.session_state["season_arc"] = result
         st.rerun()
 
@@ -3869,7 +3945,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("캐릭터 확장을 분석하고 있습니다..."):
-                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장", target=["expanded_characters"])
             st.session_state["expanded_characters"] = result
             st.rerun()
     else:
@@ -3887,7 +3963,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("사건을 보강하고 있습니다..."):
-                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장", target=["expanded_events"])
             st.session_state["expanded_events"] = result
             st.rerun()
     elif st.session_state.get("expanded_events"):
@@ -3905,7 +3981,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner("핵심 요소를 추출하고 있습니다..."):
-                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장", target=["story_elements"])
             st.session_state["story_elements"] = result
             st.rerun()
     elif st.session_state["story_elements"]:
@@ -3979,7 +4055,7 @@ if st.session_state["season_arc"]:
                         locked_block=_get_locked_block(),
                     )
                     with st.spinner(f"EP{ep} 인물을 설계하고 있습니다..."):
-                        result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장")
+                        result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_EXPAND, model=_plan_model(), label="시리즈 확장", target=["ep_characters", ep])
                     if "ep_characters" not in st.session_state:
                         st.session_state["ep_characters"] = {}
                     st.session_state["ep_characters"][ep] = result
@@ -4028,7 +4104,7 @@ if st.session_state["season_arc"]:
                 locked_block=_get_locked_block(),
             )
             with st.spinner(f"EP{next_ep} 씬 플랜을 작성하고 있습니다..."):
-                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_PLAN, model=_plan_model(), label=f"EP{next_ep} 씬 플랜")
+                result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_PLAN, model=_plan_model(), label=f"EP{next_ep} 씬 플랜", target=["episode_plans", next_ep])
             st.session_state["episode_plans"][next_ep] = result
             st.rerun()
 
@@ -4276,6 +4352,7 @@ if st.session_state["episode_plans"]:
                     result = stream_response(
                         SYSTEM_PROMPT, prompt, MAX_TOKENS_BEAT,
                         label=f"EP{selected_ep} Beat {next_beat} 집필",
+                        target=["episode_beats", bk(selected_ep, next_beat)],
                     )
                 st.session_state["episode_beats"][bk(selected_ep, next_beat)] = result
 
