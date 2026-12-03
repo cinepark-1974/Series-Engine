@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.3 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.4 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -330,6 +330,15 @@
   [패치 AF] 씬 플랜 출력 계약에 충실도 규칙 추가 — 목표 씬 수는 상한,
         사건을 여덟 비트에 고르게 배분, 가공 씬 금지, 정보 소유·공개 순서·
         횟수 규약·연표 준수, [작가 스토리라인 대응표] 필수.
+
+★ v2.3.4 (2026-12-03) — 씬 플랜: 사건 배분표 선행 + 구조 모델 상향
+  실측: v2.3.3 규칙으로 다시 만든 EP1 플랜(32씬). 분량 채우기와 사실 반전은
+        사라졌으나, 문자를 받기 전에 결박된 아버지를 먼저 보는 씬, 피의 밤 이전의
+        중수청 근무, 비워 둬야 할 진의 얼굴을 EP1에 공개하는 씬이 나왔고
+        대응표는 출력되지 않았다.
+  [패치 AG] 씬을 쓰기 전에 [작가 스토리라인 사건 배분표]를 먼저 쓰게 한다.
+        마지막 점검에 충실도 검수 6항목 추가. 구조 모델 기본값을
+        claude-opus-5-5로 변경 (사이드바에서 선택 가능).
 """
 
 import streamlit as st
@@ -391,8 +400,8 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.3"
-ENGINE_BUILD_DATE = "2026-12-02"
+ENGINE_VERSION = "v2.3.4"
+ENGINE_BUILD_DATE = "2026-12-03"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1700,11 +1709,13 @@ details[open] > div { background-color: var(--card) !important; }
 # 모델 & 토큰 설정
 # ──────────────────────────────────────────────
 MODEL_WRITE = "claude-opus-4-6"       # 집필 기본값 (비트 쓰기, 다시 쓰기)
-MODEL_PLAN  = "claude-sonnet-4-6"    # 구조 작업 기본값 (시즌 아크, 씬 플랜, 요소 추출)
+# ★ v2.3.4 — 구조 작업 기본값을 opus-5-5로 올린다. sonnet-4-6은 씬 플랜에서 작가 스토리라인의
+#   세부 제약(정보 소유, 공개 순서, 연표)을 두 번 연속 놓쳤다 (「왕게임」 r17 EP1 실측).
+MODEL_PLAN  = "claude-opus-5-5"      # 구조 작업 기본값 (시즌 아크, 씬 플랜, 요소 추출)
 # ★ v2.3.0 — 사이드바에서 선택 가능한 모델. 기본값은 기존 모델 그대로 둔다
 #   (같은 비트를 두 모델로 써서 비교할 수 있도록). 4-6 계열은 2027-02 이후 종료 예정.
 MODEL_WRITE_OPTIONS = ["claude-opus-4-6", "claude-opus-5-5"]
-MODEL_PLAN_OPTIONS = ["claude-sonnet-4-6", "claude-sonnet-5-5"]
+MODEL_PLAN_OPTIONS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-opus-4-6"]
 # 100만 토큰당 USD (입력, 출력) — platform.claude.com 모델 개요, 2026-12-02 확인
 MODEL_PRICES = {
     "claude-opus-4-6": (5.0, 25.0),
