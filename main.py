@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.11 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.12 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -416,6 +416,10 @@
         비트부터 그 부분은 입력 단가의 10%. 사이드바 비용 계산에 캐시 쓰기·읽기를 반영.
   [패치 BA] 장면 예시 — 고쳐 쓴 EP1의 S#19(안산 경찰서, 시도→막힘→다른 수→작은 결과)를
         비트 집필 프롬프트에 넣었다. 다른 작품에서는 모양만 보게 하고 내용은 가져오지 않게 했다.
+★ v2.3.12 (2026-12-04) — 지문 작법 (사람이 지문을 다시 쓴 EP1 원고를 반영)
+  [패치 BB] 지문 작법 — 집필 규칙 (8): 한 문단 한 컷, 읽는 시간≈화면 시간, 힘 있는 동사, 부정형 지문 금지,
+    정보 전달용 CLOSE UP·INSERT 금지, 씬은 결정의 순간에 끝, 대사 있는 단역에 이름. 고쳐 쓴 EP1 S#2 지문 예시 추가.
+  [패치 BC] 통독 점검 항목 5종 추가 — 찍을 수 없는 지문, 약한 지문, 정보 컷, 씬 꼬리, 단역 이름.
 """
 
 import streamlit as st
@@ -430,7 +434,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.11":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.12":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -448,7 +452,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.11"
+_EXPECTED_BUILD = "v2.3.12"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -513,7 +517,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.11"
+ENGINE_VERSION = "v2.3.12"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
