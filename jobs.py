@@ -21,6 +21,27 @@ JOBS = {}
 MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
 MAX_RETRIES = 2         # 연결 끊김·과부하 재시도 최대 횟수
 RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
+# ★ v2.3.5 — 5.x 계열 모델은 추론(thinking)이 항상 켜져 있고, 추론 토큰도 max_tokens에 포함된다.
+#   (platform.claude.com Opus 5.5 migration guide, 2026-12-03 확인. 추론은 끌 수 없다.)
+#   실측: opus-5-5에 max_tokens 16,000을 주자 추론이 한도를 다 써서 본문이 0자였다.
+#   본문 한도 위에 추론 몫을 따로 얹는다.
+THINKING_HEADROOM = 32000
+MAX_TOKENS_CEILING = 64000
+MAX_EMPTY_RETRIES = 2   # 추론만 하고 본문 없이 한도에 걸렸을 때 한도를 올려 재시도하는 횟수
+
+
+def always_thinks(model: str) -> bool:
+    """추론이 항상 켜져 있는 모델인지 (모델 ID의 세대 숫자로 판별: claude-<계열>-5-x)."""
+    parts = (model or "").split("-")
+    return len(parts) >= 3 and parts[0] == "claude" and parts[2].isdigit() and int(parts[2]) >= 5
+
+
+def effective_max_tokens(model: str, max_tokens: int) -> int:
+    if always_thinks(model):
+        return min(max_tokens + THINKING_HEADROOM, MAX_TOKENS_CEILING)
+    return max_tokens
+
+
 CONTINUE_INSTRUCTION = (
     "직전 출력이 분량 한도에서 끊겼다. 끊긴 지점 바로 다음 글자부터 이어서 쓴다. "
     "이미 쓴 내용을 반복하지 않는다. 인사말·설명·머리말 없이 본문만 쓴다. "
@@ -76,6 +97,8 @@ def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: st
     messages = _continuation_messages(prompt, full) if full else [{"role": "user", "content": prompt}]
     continuations = 0
     retries = 0
+    empty_retries = 0
+    max_tokens = effective_max_tokens(model, max_tokens)
     try:
         while True:
             chunk = []
@@ -114,6 +137,11 @@ def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: st
             full = join_continuation(full, "".join(chunk))
             job["text"] = full
             job["stop"] = stop_reason
+            if stop_reason == "max_tokens" and not full.strip() and empty_retries < MAX_EMPTY_RETRIES:
+                # 본문 없이 한도에 걸렸다 = 추론이 한도를 다 썼다. 한도를 올려 다시 한다.
+                empty_retries += 1
+                max_tokens = min(max_tokens * 2, MAX_TOKENS_CEILING)
+                continue
             if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS and full:
                 continuations += 1
                 job["cont"] = continuations
