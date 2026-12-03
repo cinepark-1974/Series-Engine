@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# BLUE JEANS SERIES ENGINE v2.3.5
+# BLUE JEANS SERIES ENGINE v2.3.6
 # prompt.py — Full Version (Creator Engine v1.9 + Writer Engine v2.2 동기화)
 # © 2026 BLUE JEANS PICTURES
 #
@@ -3328,6 +3328,34 @@ def build_write_episode_beat_prompt(
             f"→ 위 구간의 씬만, 적힌 순서대로 집필한다. 다른 비트의 씬을 당겨 쓰지 않는다.\n"
         )
 
+    # ★ v2.3.6 — 비트 경계 + 카메라 지문 규칙 (출력 지시 바로 앞에 둔다)
+    _next_beat_section = extract_beat_plan_section(episode_plan, beat_num + 1) if beat_num < 7 else ""
+    _next_first_scene = ""
+    if _next_beat_section:
+        _m_next = _re_v23.search(r"(?m)^[#\*\s]*S#\s*\d+[^\n]*(?:\n[^\n]+){0,4}", _next_beat_section)
+        if _m_next:
+            _next_first_scene = _m_next.group(0).strip()
+    final_rules_block = (
+        "\n[★★ v2.3.6 — 마지막 규칙 두 가지 — 「왕게임」 EP1 Beat 0 초고 실측]\n"
+        "\n(1) 씬은 씬 플랜 요약에 적힌 데서 끝난다.\n"
+        "- 요약의 마지막 사건이 일어나면 그 씬을 끝낸다. 그 뒤에 이어질 통화, 출발, 이동, 결심을 덧붙이지 않는다.\n"
+        "- 요약에 없는 인물 간 대화를 새로 만들어 사건을 진행시키지 않는다.\n"
+    )
+    if _next_first_scene:
+        final_rules_block += (
+            "- 다음 비트의 첫 씬은 아래와 같다. 여기서 일어날 일을 이번 비트에서 미리 쓰지 않는다.\n"
+            f"  [다음 비트 첫 씬 — 쓰지 않는다]\n  {_next_first_scene}\n"
+        )
+    final_rules_block += (
+        "\n(2) 지문에는 카메라에 찍히는 것만 쓴다.\n"
+        "- 인물의 과거, 지난 기간, 행동의 이유, 규칙이나 감정의 작용, 사건의 의미를 지문으로 설명하지 않는다.\n"
+        "- 쓰지 않는 문장의 예: '3년이다. 마지막 연락은 ~한 날이었다.' / '두 번째 규칙이 그를 붙잡아 두고 있다.' /\n"
+        "  '보고서는 ~로 먼저 흘러갔다.' / '그는 아직 모른다.' — 화면에 보이지 않는다.\n"
+        "- 그 정보가 꼭 필요하면 찍히는 것으로 바꾼다 (문자 목록의 날짜, 송금 내역 화면, 열람 이력의 날짜, 인물의 행동).\n"
+        "  바꿀 수 없으면 쓰지 않는다. 관객이 나중에 알아도 되는 정보는 지금 설명하지 않는다.\n"
+        "- 한 대화 안에서 같은 인물의 지시가 서로 어긋나지 않게 쓴다.\n"
+    )
+
     # ★ v2.3.0 — 캐릭터 바이블: 글자 수로 자르지 않는다.
     #   분량 이내면 전문, 넘으면 이 비트에 나오는 인물은 전문 + 나머지는 요약.
     if character_bible:
@@ -3795,7 +3823,7 @@ Goal↔Need 간극: EP1~4=벌어짐 / EP5~6=인식 / EP7~8=합치 또는 선택.
    비트 간 장면 중복(A17) — 1개라도 해당되면 다시 써라.
 20. 서사동력 검증 — 이 비트에서 주인공의 행동이 desire_origin(loss/lack)과 arc_direction에 일치하는가?
     Goal을 추구하면서 Need와의 간극이 드러나는가? 서사동력과 어긋나는 행동은 캐릭터 일관성의 붕괴다.
-
+{final_rules_block}
 [OUTPUT]
 맨 위에 헤더:
 
