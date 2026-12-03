@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.7 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.8 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -359,6 +359,31 @@
         S#8(VIP룸)에서 전화 대사로 미리 썼다. 그대로 가면 같은 대사가 두 번 나온다.
   [패치 AJ] 씬 플랜의 뒤 비트에서 따옴표로 인용된 대사를 뽑아 "이번 비트에서
         쓰지 않는다" 목록으로 제시한다. 서술자의 짐작·예고, 플랜에 없는 새 떡밥 금지.
+
+★ v2.3.8 (2026-12-03) — 극화: 받아 적는 엔진에서 장면을 만드는 엔진으로
+  실측: 「왕게임」 EP1 v1.0(27씬)은 스토리라인의 사건 25개를 다 썼는데, 피의 밤 이후
+        주인공이 얻으려다 막히는 사건이 0개였다. 엔진이 스토리라인의 문장(결과)을
+        장면 모양으로 옮겨 적기만 했다. v2.3.3~4의 "기획안에 없는 것을 넣지 않는다"가
+        사실을 지어내는 것과 극화하는 것을 구분하지 않고 둘 다 막은 탓도 있다.
+  [패치 AK] 사실과 극화의 구분 (씬 플랜)
+        · 사실(무슨 일이 있었나)은 작가 몫 — 엔진은 채우지 않고 [빈칸 목록]으로 알린다.
+        · 극화(인물이 어떻게 얻으려 하고 무엇에 막히나)는 엔진 몫 — [극화] 씬을 만든다.
+        · 머리말: 에피소드 목표 / 막는 힘 / 마지막 씬 전에는 말하지 않는 정보.
+        · 사건 배분표에 유형 칸(추구·적대·통보·소개·심기). 소개 단독 씬 금지.
+        · 씬 요약 2~3줄 → 씬 설계 카드(원하는 것 / 막는 것 / 수 / 끝에 바뀌는 것).
+        · 코드 검사: 추구 씬이 없는 비트가 둘 이상 이어지면 경고.
+  [패치 AL] 빈칸 — 작가 결정 칸 (gap_decisions)
+        · 플랜의 [빈칸]을 화면에 보여 주고, 작가가 정한 내용을 플랜·집필에 사실로 전달.
+        · 정하지 않은 빈칸은 "채우지 않는다, 결과까지만 쓴다"로 집필에 전달.
+        · 기존 open_items(<OPEN> = AI에게 위임)와는 반대 의미라 칸을 분리했다.
+  [패치 AM] 확정 사실 표 — 비트마다 메모 끝에 누적, 다음 비트가 입력으로 받는다
+        (주소·날짜와 시각·부상 부위·차량·누가 무엇을 아는가·숫자).
+  [패치 AN] 분량 — 씬 유형별 기준 (추구·적대 1,200~2,000자 / 심기 200~500자).
+        "비트당 4,000~6,000자"는 비트당 6씬을 전제한 숫자라 삭제. 씬별 글자 수 측정 표.
+  [패치 AO] 통독 점검 — 한 회를 다 쓴 뒤 별도 호출로 원고를 읽고 위반 문장을 옮겨 적는다.
+        걸린 씬이 있는 비트만 고쳐 쓴다 (걸리지 않은 씬은 그대로).
+  [패치 AP] 출력 오류 — docx에서 [/INSERT]가 내용보다 먼저 찍히던 문제,
+        탭으로 시작하는 대사 둘째 줄이 지문 서식으로 나가던 문제, 실제 방송사명 검출.
 """
 
 import streamlit as st
@@ -382,6 +407,21 @@ from prompt import (
     check_season_arc,
     check_episode_plan,
     extract_beat_plan_section,
+    # ★ v2.3.8 — 극화 설계 / 빈칸 / 확정 사실 / 통독 점검
+    extract_plan_head,
+    parse_plan_gaps,
+    plan_scene_types,
+    plan_beat_scene_numbers,
+    measure_scenes,
+    find_banned_names,
+    latest_fact_ledger,
+    assemble_episode_script,
+    review_findings_for_beat,
+    build_episode_review_prompt,
+    build_fix_beat_prompt,
+    select_character_blocks,
+    extract_episode_storyline,
+    SCENE_LENGTH_BY_TYPE,
     GENRE_RULES,
     SEASON_BEATS_8,
     SEASON_BEATS_6,
@@ -420,7 +460,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.7"
+ENGINE_VERSION = "v2.3.8"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -1794,6 +1834,8 @@ _BACKUP_KEYS = [
     "showrunner_notes",      # v2.0.4
     "expression_exemptions", # ★ v2.2.1 — 작품별 면제 문구
     "usage_log",             # ★ v2.3.0 — 호출별 토큰 사용량
+    "gap_decisions",         # ★ v2.3.8 — 빈칸에 대한 작가 결정 {"회차": "텍스트"}
+    "episode_reviews",       # ★ v2.3.8 — 통독 점검 결과 {"회차": "텍스트"}
 ]
 _INT_KEYED = ("episode_plans", "ep_characters")
 
@@ -1827,6 +1869,23 @@ def _restore_snapshot(snap: dict):
     st.session_state["expression_exemptions_input"] = "\n".join(
         st.session_state.get("expression_exemptions") or []
     )
+    # ★ v2.3.8 — 빈칸 결정 칸 (위젯 key)
+    for _gk, _gv in (st.session_state.get("gap_decisions") or {}).items():
+        st.session_state[f"gap_dec_input_{_gk}"] = _gv or ""
+
+
+def _gap_decision(ep) -> str:
+    """★ v2.3.8 — 이 회의 빈칸에 대해 작가가 적은 결정."""
+    d = st.session_state.get("gap_decisions") or {}
+    return (d.get(str(ep)) or d.get(ep) or "").strip()
+
+
+def _open_gaps(ep) -> list:
+    """★ v2.3.8 — 씬 플랜이 올린 빈칸 목록. 작가 결정이 적혀 있으면 빈 목록
+    (결정 내용이 사실로 전달되므로 '채우지 않는다' 지시는 뺀다)."""
+    plan = (st.session_state.get("episode_plans") or {}).get(ep, "")
+    gaps = parse_plan_gaps(plan)
+    return [] if _gap_decision(ep) else gaps
 
 
 def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
@@ -1957,6 +2016,8 @@ DEFAULTS = {
     "ep_characters": {},
     "locked_items": [],
     "open_items": [],
+    "gap_decisions": {},        # ★ v2.3.8
+    "episode_reviews": {},      # ★ v2.3.8
     "producer_notes_write": "",
     "season_expression_db": {},  # v2.0
     "monitoring_feedback": "",  # v2.0.4 — 외부 모니터링 의견
@@ -2159,6 +2220,12 @@ def strip_beat_meta(beat_text: str) -> str:
     idx = beat_text.find("\n---\n")
     if idx > 0:
         return beat_text[:idx].rstrip()
+    # ★ v2.3.8 — 구분선 표기가 다르거나('--- ', '----') 구분선 없이 '내부 메모'로 시작해도 잘라 낸다
+    if "내부 메모" in beat_text:
+        from prompt import split_beat_text as _split_beat_text
+        _body, _memo = _split_beat_text(beat_text)
+        if _memo and _body.strip():
+            return _re_prop.sub(r"\n-{3,}[ \t]*$", "", _body.rstrip()).rstrip()
     return beat_text.rstrip()
 
 
@@ -3194,6 +3261,43 @@ def make_series_docx_bytes(
             prev_block_type = "dialogue"
             continue
 
+        # ★ v2.3.8 — 탭으로 시작하는 대사 둘째 줄 ("\t\t(끊기 전에) ...")은 앞 대사의 연속이다.
+        #   이전에는 지문 서식으로 나가서 들여쓰기가 어긋났다.
+        if prev_block_type == "dialogue" and re.match(r'^\t+\S', line):
+            _cm2 = re.match(r'^\((.+?)\)\s*(.*)$', stripped)
+            if _cm2:
+                add_dialogue("", _cm2.group(1), _cm2.group(2), continuation=True)
+            else:
+                add_dialogue("", "", stripped, continuation=True)
+            i += 1
+            continue
+
+        # ★ v2.3.8 — INSERT 블록은 [/INSERT]까지 한 덩어리로 모아서 넘긴다.
+        #   이전에는 한 줄씩 넘겨서 'INSERT — 제목' 줄만으로 빈 블록이 닫히고
+        #   ([/INSERT]가 먼저 찍히고) 내용이 그 뒤에 지문으로 나갔다.
+        if re.match(r'^INSERT\s*[—\-:]', stripped, re.IGNORECASE):
+            _blk = [stripped]
+            _j = i + 1
+            _closed = False
+            while _j < len(lines) and _j - i <= 40:
+                _bs = lines[_j].strip()
+                if re.match(r'^\[/INSERT\]?$', _bs, re.IGNORECASE):
+                    _blk.append(_bs)
+                    _j += 1
+                    _closed = True
+                    break
+                if heading_re.match(_bs) or inline_dialogue_re.match(_bs):
+                    break
+                _blk.append(_bs)
+                _j += 1
+            if _closed:
+                if prev_block_type == "dialogue":
+                    add_blank_line()
+                add_insert_block(_blk[0], [b for b in _blk[1:-1] if b])
+                prev_block_type = "insert"
+                i = _j
+                continue
+
         # ── 일반 지문 ──
         if prev_block_type == "dialogue":
             add_blank_line()
@@ -4066,6 +4170,63 @@ if st.session_state["season_arc"]:
                         f"EP{ep} 씬 플랜이 완성되지 않았습니다. " + " / ".join(_plan_msgs)
                         + f" · 마지막 씬 번호 S#{_plan_chk['max_scene']}"
                     )
+                # ★ v2.3.8 — 극화 설계 검사 (정보·경고. 집필을 막지는 않는다)
+                _head = _plan_chk.get("head") or {}
+                _pl = _plan_chk.get("protagonist_line") or {}
+                if _head.get("goal"):
+                    st.markdown(
+                        f"**에피소드 목표** — {_head['goal']}  \n"
+                        f"**막는 힘** — {_head.get('obstacle') or '(적히지 않음)'}  \n"
+                        f"**마지막 씬 전에는 말하지 않는 정보** — {_head.get('withheld') or '(적히지 않음)'}"
+                    )
+                else:
+                    st.warning(
+                        "이 씬 플랜에는 에피소드 목표가 없습니다 (v2.3.8 이전에 만든 플랜). "
+                        "주인공의 행동선을 세우려면 플랜을 다시 생성하십시오."
+                    )
+                if _pl.get("typed_scenes"):
+                    _pb = _pl.get("pursuit_by_beat") or {}
+                    st.caption(
+                        "주인공 추구 씬 — "
+                        + " · ".join(
+                            f"B{b}: " + (", ".join(f"S#{n}" for n in _pb.get(b, [])) or "없음")
+                            for b in range(8)
+                        )
+                    )
+                    for _run in _pl.get("no_pursuit_runs") or []:
+                        st.warning(
+                            "주인공이 얻으려다 막히는 씬이 없는 비트가 이어집니다: "
+                            + ", ".join(f"Beat {b}" for b in _run)
+                            + ". 이 구간에서 주인공이 무엇을 쫓는지 빈칸 결정 칸에 적고 플랜을 다시 생성하십시오."
+                        )
+                    if _pl.get("solo_intro_scenes"):
+                        st.caption(
+                            "소개만 하는 씬: "
+                            + ", ".join(f"S#{n}" for n in _pl["solo_intro_scenes"])
+                            + " (추구·적대 씬 안으로 넣는 것이 원칙)"
+                        )
+                _gaps = _plan_chk.get("gaps") or []
+                if _gaps:
+                    st.markdown(f"**빈칸 {len(_gaps)}건** — 기획 자료에 없어서 엔진이 채우지 않은 곳입니다.")
+                    for _g in _gaps:
+                        st.markdown(f"- {_g}")
+                st.session_state.setdefault(
+                    f"gap_dec_input_{ep}",
+                    (st.session_state.get("gap_decisions") or {}).get(str(ep), ""),
+                )
+                _gd_text = st.text_area(
+                    f"EP{ep} 빈칸에 대한 작가 결정 (한 줄에 하나)",
+                    height=120,
+                    placeholder="예: 한지석은 복면의 남자가 휘두른 망치에 왼쪽 관자놀이를 맞고 쓰러진다\n"
+                                "예: 박철은 캄보디아 여권으로 외국인 심사대를 지난다",
+                    key=f"gap_dec_input_{ep}",
+                    help="여기 적은 내용은 사실로 취급되어 씬 플랜 재생성과 비트 집필에 그대로 전달됩니다. "
+                         "비워 두면 엔진은 그 대목을 '화면에 보이는 결과'까지만 씁니다.",
+                )
+                _gd_all = dict(st.session_state.get("gap_decisions") or {})
+                _gd_all[str(ep)] = (_gd_text or "").strip()
+                st.session_state["gap_decisions"] = _gd_all
+
                 _regen_plan_ok = st.checkbox(
                     f"EP{ep} 씬 플랜을 지우고 다시 생성합니다", key=f"regen_plan_confirm_{ep}"
                 )
@@ -4140,6 +4301,7 @@ if st.session_state["season_arc"]:
                 prev_episode_plan=prev_plan,
                 prev_episode_last_scene=prev_last_scene,
                 locked_block=_get_locked_block(),
+                author_decisions=_gap_decision(next_ep),  # ★ v2.3.8
             )
             with st.spinner(f"EP{next_ep} 씬 플랜을 작성하고 있습니다..."):
                 result = stream_response(PLAN_SYSTEM_PROMPT, prompt, MAX_TOKENS_PLAN, model=_plan_model(), label=f"EP{next_ep} 씬 플랜", target=["episode_plans", next_ep])
@@ -4385,6 +4547,9 @@ if st.session_state["episode_plans"]:
                     world_setting=st.session_state.get("inputs", {}).get("world", ""),
                     # ★ v2.3.0 — 확장 인물·직업팩·시대팩 분리 전달
                     character_extras=char_extras,
+                    # ★ v2.3.8 — 빈칸: 작가 결정은 사실로, 미결정은 '채우지 않는다'로
+                    author_decisions=_gap_decision(selected_ep),
+                    open_gaps=_open_gaps(selected_ep),
                 )
                 with st.spinner(f"EP{selected_ep} Beat {next_beat}을 집필하고 있습니다..."):
                     result = stream_response(
@@ -4475,6 +4640,136 @@ if st.session_state["episode_plans"]:
                     ),
                 }
                 st.rerun()
+
+        # ★ v2.3.8 — 씬 분량 측정 + 통독 점검
+        _ep_beats_all = st.session_state.get("episode_beats", {})
+        _written = [b for b in range(8) if bk(selected_ep, b) in _ep_beats_all]
+        if _written:
+            _plan_now = st.session_state["episode_plans"][selected_ep]
+            _types_now = plan_scene_types(_plan_now)
+            with st.expander(f"📏 EP{selected_ep} 씬 분량 (집필된 비트)", expanded=False):
+                _rows, _total, _thin = [], 0, []
+                for _b in _written:
+                    for _sc in measure_scenes(_ep_beats_all[bk(selected_ep, _b)]):
+                        _t = _types_now.get(_sc["num"], "")
+                        _lo, _hi = SCENE_LENGTH_BY_TYPE.get(_t, (0, 0))
+                        _flag = ""
+                        if _lo and _sc["chars"] < _lo * 0.8:
+                            _flag = "얇음"
+                            _thin.append(_sc["num"])
+                        _rows.append({
+                            "비트": _b, "씬": f"S#{_sc['num']}", "유형": _t or "-",
+                            "글자 수": _sc["chars"], "대사 줄": _sc["dialogue"],
+                            "기준": f"{_lo:,}~{_hi:,}" if _lo else "-", "판정": _flag,
+                        })
+                        _total += _sc["chars"]
+                st.caption(
+                    f"본문 합계 {_total:,}자 · 씬 {len(_rows)}개"
+                    + (f" · 기준보다 얇은 씬: {', '.join(f'S#{n}' for n in _thin)}" if _thin else "")
+                )
+                st.dataframe(_rows, hide_index=True)
+                _bad_names = []
+                for _b in _written:
+                    for _w in find_banned_names(_ep_beats_all[bk(selected_ep, _b)]):
+                        _bad_names.append(f"Beat {_b}: {_w}")
+                if _bad_names:
+                    st.warning("실제 방송사·신문사 이름이 들어 있습니다 — " + " / ".join(_bad_names))
+
+            st.markdown('<div class="cl">📖 통독 점검</div>', unsafe_allow_html=True)
+            st.caption(
+                "집필과 다른 호출이 원고를 처음부터 읽고, 규칙을 어긴 문장을 그대로 옮겨 적습니다. "
+                "속마음 지문, 미리 샌 정보, 씬마다 달라진 주소·부상·시각, 기획안에 없는 사건, 주인공의 행동이 없는 비트를 찾습니다."
+            )
+            _reviews = st.session_state.get("episode_reviews") or {}
+            _review_now = _reviews.get(str(selected_ep), "")
+            if st.button(
+                f"📖 EP{selected_ep} 통독 점검" + (" 다시 하기" if _review_now else ""),
+                key=f"review_btn_{selected_ep}",
+                use_container_width=True,
+            ):
+                _script = assemble_episode_script(_ep_beats_all, selected_ep)
+                _bible = st.session_state["inputs"].get("characters", "")
+                _speech = select_character_blocks(_bible, focus_text=_script) if _bible else ""
+                _gap_txt = "\n".join(f"- {g}" for g in _open_gaps(selected_ep))
+                _dec = _gap_decision(selected_ep)
+                if _dec:
+                    _gap_txt = (_gap_txt + "\n" if _gap_txt else "") + "[작가가 정한 사실]\n" + _dec
+                _rv_prompt = build_episode_review_prompt(
+                    _script, selected_ep,
+                    plan_head=extract_plan_head(_plan_now),
+                    fact_ledger=latest_fact_ledger(_ep_beats_all, selected_ep, max(_written) + 1),
+                    locked_block=_get_locked_block(),
+                    gap_block=_gap_txt,
+                    speech_rules=_speech,
+                    author_storyline=extract_episode_storyline(
+                        st.session_state["inputs"].get("structure", ""), selected_ep
+                    ),
+                )
+                with st.spinner(f"EP{selected_ep}을 통독하고 있습니다..."):
+                    _rv = stream_response(
+                        PLAN_SYSTEM_PROMPT, _rv_prompt, MAX_TOKENS_PLAN,
+                        model=_plan_model(), label=f"EP{selected_ep} 통독 점검",
+                        target=["episode_reviews", str(selected_ep)],
+                    )
+                _reviews = dict(st.session_state.get("episode_reviews") or {})
+                _reviews[str(selected_ep)] = _rv
+                st.session_state["episode_reviews"] = _reviews
+                st.rerun()
+
+            if _review_now:
+                with st.expander(f"📖 EP{selected_ep} 통독 점검 결과", expanded=True):
+                    st.text(_review_now)
+                    build_txt_download(_review_now, f"EP{selected_ep}_review.txt")
+                _beat_scene_map = {
+                    _b: [x["num"] for x in measure_scenes(_ep_beats_all[bk(selected_ep, _b)])]
+                    for _b in _written
+                }
+                _fix_targets = [
+                    (_b, review_findings_for_beat(_review_now, _beat_scene_map[_b])) for _b in _written
+                ]
+                _fix_targets = [(b, f) for b, f in _fix_targets if f]
+                if _fix_targets:
+                    st.caption("걸린 씬이 있는 비트만 고쳐 씁니다. 걸리지 않은 씬은 그대로 둡니다.")
+                    _fix_extra = st.text_area(
+                        "고쳐 쓸 때 덧붙일 지시 (선택)",
+                        height=68,
+                        key=f"fix_extra_{selected_ep}",
+                        placeholder="예: S#10의 총격은 지우고 플랜대로만 쓴다",
+                    )
+                    for _b, _fnd in _fix_targets:
+                        if st.button(
+                            f"🩹 Beat {_b} 고쳐 쓰기 — 걸린 문장 {len(_fnd)}건",
+                            key=f"fix_btn_{selected_ep}_{_b}",
+                        ):
+                            _orig = _ep_beats_all[bk(selected_ep, _b)]
+                            _fx_prompt = build_fix_beat_prompt(
+                                _orig, _fnd, selected_ep, _b,
+                                fact_ledger=latest_fact_ledger(_ep_beats_all, selected_ep, max(_written) + 1),
+                                locked_block=_get_locked_block(),
+                                character_block=select_character_blocks(
+                                    st.session_state["inputs"].get("characters", ""), focus_text=_orig
+                                ) if st.session_state["inputs"].get("characters") else "",
+                                plan_section=extract_beat_plan_section(_plan_now, _b),
+                                plan_head=extract_plan_head(_plan_now),
+                                extra_instruction=_fix_extra or "",
+                            )
+                            with st.spinner(f"Beat {_b}의 걸린 씬을 고쳐 쓰고 있습니다..."):
+                                _fixed = stream_response(
+                                    SYSTEM_PROMPT, _fx_prompt, MAX_TOKENS_REWRITE,
+                                    label=f"EP{selected_ep} Beat {_b} 고쳐 쓰기",
+                                    target=["episode_beats", bk(selected_ep, _b)],
+                                )
+                            st.session_state["episode_beats"][bk(selected_ep, _b)] = _fixed
+                            _exempt = st.session_state.get("expression_exemptions") or []
+                            _seed_names = (st.session_state.get("season_expression_db") or {}).get("_names") or []
+                            st.session_state["season_expression_db"] = rebuild_expression_db(
+                                st.session_state.get("episode_beats", {}),
+                                exemptions=_exempt,
+                                seed_names=_seed_names,
+                            )
+                            st.rerun()
+                else:
+                    st.caption("통독 점검에서 걸린 씬이 없습니다.")
 
 
 # ══════════════════════════════════════════════
@@ -4666,6 +4961,12 @@ def _import_session_backup(raw_bytes: bytes) -> dict:
     for _wk in _WIDGET_KEYS_IN_BACKUP:
         if _wk in session_data:
             pending[_wk] = session_data[_wk] or ""
+
+    # ★ v2.3.8 — 빈칸 결정 칸
+    _gd = session_data.get("gap_decisions") or {}
+    if isinstance(_gd, dict):
+        for _gk, _gv in _gd.items():
+            pending[f"gap_dec_input_{_gk}"] = _gv or ""
 
     if pending:
         st.session_state["_pending_widget_sync"] = pending

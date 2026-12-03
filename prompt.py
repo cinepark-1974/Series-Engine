@@ -2487,6 +2487,361 @@ def extract_beat_plan_section(episode_plan: str, beat_num: int) -> str:
 _PLAN_DIALOGUE_RE = _re_v23.compile(r"(?m)^[^\n:|#\[\-\*]{1,12}[ \t]:[ \t]\S")
 
 
+# ═══════════════════════════════════════════════════════════
+# ★ v2.3.8 — 극화 설계 / 빈칸 / 확정 사실 / 분량 측정 헬퍼
+# ═══════════════════════════════════════════════════════════
+# 배경: 「왕게임」 EP1 v1.0 검토. 스토리라인의 사건 25개를 다 썼는데
+#   피의 밤 이후 주인공이 얻으려다 막히는 사건이 0개였다. 엔진이 스토리라인의
+#   문장(결과)을 장면 모양으로 옮겨 적기만 했기 때문이다.
+#   - 사실(무슨 일이 있었나)은 작가 몫: 엔진은 채우지 않고 빈칸으로 알린다.
+#   - 극화(인물이 그것을 어떻게 얻으려 하고 무엇에 막히나)는 엔진 몫.
+
+SCENE_TYPES = ("추구", "적대", "통보", "소개", "심기")
+
+# 유형별 분량 기준 (글자 수). 기준 원고가 있으면 그 실측값을 함께 알려 준다.
+SCENE_LENGTH_BY_TYPE = {
+    "추구": (1200, 2000),
+    "적대": (1200, 2000),
+    "통보": (600, 900),
+    "소개": (600, 900),
+    "심기": (200, 500),
+}
+
+# 실제 방송사·신문사 이름 (대본에 쓰지 않는다)
+BANNED_REAL_NAMES = [
+    "MBC", "KBS", "SBS", "JTBC", "tvN", "YTN", "MBN", "TV조선", "채널A",
+    "연합뉴스", "조선일보", "중앙일보", "동아일보", "한겨레", "경향신문", "뉴스타파",
+]
+
+_PLAN_HEAD_FIELDS = {
+    "goal": "에피소드 목표",
+    "obstacle": "막는 힘",
+    "withheld": "마지막 씬 전에는 말하지 않는 정보",
+    "pov": "POV 인물",
+}
+
+
+def extract_plan_head(episode_plan: str) -> dict:
+    """씬 플랜 머리말에서 에피소드 목표 / 막는 힘 / 말하지 않는 정보 / POV 인물을 뽑는다."""
+    out = {}
+    for key, label in _PLAN_HEAD_FIELDS.items():
+        m = _re_v23.search(r"(?m)^[\s>\-\*]*\**\s*" + _re_v23.escape(label) + r"\s*\**\s*[:：]\s*\**\s*(.+)$",
+                           episode_plan or "")
+        out[key] = m.group(1).strip().strip("*").strip() if m else ""
+    return out
+
+
+def plan_scene_types(episode_plan: str) -> dict:
+    """씬 플랜의 씬 헤딩에서 {씬 번호: 유형}을 뽑는다 ('유형: 추구' 표기)."""
+    out = {}
+    for m in _re_v23.finditer(r"(?m)^[#\*\s>]*S#\s*(\d+)\.?[^\n]*", episode_plan or ""):
+        line = m.group(0)
+        if not _re_v23.search(r"(?:INT|EXT)", line):
+            continue
+        t = _re_v23.search(r"유형\s*[:：]\s*\**\s*(추구|적대|통보|소개|심기)", line)
+        num = int(m.group(1))
+        if t and num not in out:
+            out[num] = t.group(1)
+        out.setdefault(num, "")
+    return out
+
+
+def plan_beat_scene_numbers(episode_plan: str) -> dict:
+    """{비트 번호: [씬 번호, ...]}"""
+    out = {}
+    for b in range(8):
+        sec = extract_beat_plan_section(episode_plan, b)
+        nums = []
+        for m in _re_v23.finditer(r"(?m)^[#\*\s>]*S#\s*(\d+)\.?\s*\**\s*(?:INT|EXT)", sec):
+            n = int(m.group(1))
+            if n not in nums:
+                nums.append(n)
+        out[b] = nums
+    return out
+
+
+def parse_plan_gaps(episode_plan: str) -> list:
+    """씬 플랜의 [빈칸] 줄을 뽑는다."""
+    gaps = []
+    for m in _re_v23.finditer(r"(?m)^[\s>\-\*\d\.]*\[빈칸\]\s*(.+)$", episode_plan or ""):
+        g = m.group(1).strip()
+        if g and "종류 /" not in g[:8] and g not in gaps:
+            gaps.append(g)
+    return gaps
+
+
+def check_protagonist_line(episode_plan: str) -> dict:
+    """주인공 행동선 검사 — 비트별 추구 씬 수, 추구가 없는 비트가 이어지는 구간."""
+    types = plan_scene_types(episode_plan)
+    by_beat = plan_beat_scene_numbers(episode_plan)
+    typed = sum(1 for v in types.values() if v)
+    pursuit = {b: [n for n in nums if types.get(n) == "추구"] for b, nums in by_beat.items()}
+    runs, cur = [], []
+    for b in range(1, 8):          # Cold Opening은 예외
+        if by_beat.get(b) and not pursuit.get(b):
+            cur.append(b)
+        else:
+            if len(cur) >= 2:
+                runs.append(cur)
+            cur = []
+    if len(cur) >= 2:
+        runs.append(cur)
+    solo_intro = [n for n, t in types.items() if t == "소개"]
+    passive = [n for n, t in types.items() if t == "통보"]
+    return {
+        "typed_scenes": typed,
+        "total_scenes": len(types),
+        "pursuit_by_beat": pursuit,
+        "no_pursuit_runs": runs,
+        "solo_intro_scenes": sorted(solo_intro),
+        "passive_scenes": sorted(passive),
+    }
+
+
+def split_beat_text(beat_text: str) -> tuple:
+    """비트 원고를 (본문, 내부 메모)로 나눈다."""
+    beat_text = beat_text or ""
+    m = _re_v23.search(r"\n-{3,}[ \t]*\n(?=[\s\*#]*내부 메모)", beat_text)
+    if not m:
+        i = beat_text.find("내부 메모")
+        if i < 0:
+            return beat_text, ""
+        j = beat_text.rfind("\n", 0, i)
+        return beat_text[: max(j, 0)], beat_text[max(j, 0):]
+    return beat_text[: m.start()], beat_text[m.start():]
+
+
+def measure_scenes(beat_text: str) -> list:
+    """본문을 씬 단위로 재서 [{'num','heading','chars','dialogue'}]를 돌려준다."""
+    body, _ = split_beat_text(beat_text)
+    parts = _re_v23.split(r"(?m)^(?=[#\*\s]*S#\s*\d+\.)", body)
+    out = []
+    for p in parts:
+        m = _re_v23.match(r"[#\*\s]*S#\s*(\d+)\.\s*([^\n]*)", p)
+        if not m:
+            continue
+        text = p.strip()
+        dlg = len(_re_v23.findall(r"(?m)^[^\n\t]{1,15}\t+\S", text))
+        dlg += len(_re_v23.findall(r"(?m)^\t{2,}[^\t\n(][^\n]*$", text))
+        out.append({
+            "num": int(m.group(1)),
+            "heading": m.group(2).strip(),
+            "chars": len(text),
+            "dialogue": dlg,
+        })
+    return out
+
+
+def reference_scene_average(style_reference: str) -> int:
+    """기준 원고에 씬 헤딩이 있으면 씬당 평균 글자 수를 돌려준다 (없으면 0)."""
+    scenes = measure_scenes(style_reference or "")
+    if len(scenes) < 2:
+        return 0
+    return int(sum(x["chars"] for x in scenes) / len(scenes))
+
+
+def find_banned_names(text: str) -> list:
+    body, _ = split_beat_text(text)
+    return [w for w in BANNED_REAL_NAMES if w in body]
+
+
+def extract_fact_ledger(beat_text: str) -> str:
+    """비트 메모 끝의 [확정 사실 / ...] 표를 뽑는다."""
+    _, memo = split_beat_text(beat_text)
+    i = memo.rfind("[확정 사실")
+    if i < 0:
+        return ""
+    block = memo[i:]
+    lines = []
+    for k, line in enumerate(block.split("\n")):
+        if k > 0 and line.strip().startswith("[") and "확정 사실" not in line:
+            break
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
+def latest_fact_ledger(episode_beats: dict, ep_num: int, beat_num: int) -> str:
+    """이 비트 직전까지 쓰인 가장 최근의 확정 사실 표 (같은 회 → 앞 회 순)."""
+    episode_beats = episode_beats or {}
+    for b in range(beat_num - 1, -1, -1):
+        led = extract_fact_ledger(episode_beats.get(f"{ep_num}_{b}", ""))
+        if led:
+            return led
+    for e in range(ep_num - 1, 0, -1):
+        for b in range(7, -1, -1):
+            led = extract_fact_ledger(episode_beats.get(f"{e}_{b}", ""))
+            if led:
+                return led
+    return ""
+
+
+FACT_LEDGER_FORMAT = (
+    "[확정 사실 / EP{ep} Beat {beat} 종료 시점]\n"
+    "- 장소와 주소: (화면이나 대사에 나온 지명·주소·상호 그대로)\n"
+    "- 날짜와 시각: (기준 사건으로부터 며칠째인지, 화면에 나온 시각)\n"
+    "- 부상과 신체 상태: (누가, 어디를, 무엇으로)\n"
+    "- 차량과 이동 수단: (누가 무엇을 타고 어디에 두었는가)\n"
+    "- 누가 무엇을 아는가: (관객 / 주인공 / 그 밖의 인물)\n"
+    "- 현장에 남은 것과 사라진 것:\n"
+    "- 숫자: (인원, 금액, 횟수 등 화면에 나온 숫자)"
+)
+
+
+def assemble_episode_script(episode_beats: dict, ep_num: int) -> str:
+    """한 회의 비트 본문만 이어 붙인다 (메모 제외)."""
+    parts = []
+    for b in range(8):
+        t = (episode_beats or {}).get(f"{ep_num}_{b}")
+        if t:
+            parts.append(split_beat_text(t)[0].strip())
+    return "\n\n\n".join(parts)
+
+
+def scene_to_beat_map(episode_beats: dict, ep_num: int) -> dict:
+    out = {}
+    for b in range(8):
+        for sc in measure_scenes((episode_beats or {}).get(f"{ep_num}_{b}", "")):
+            out.setdefault(sc["num"], b)
+    return out
+
+
+def review_findings_for_beat(review_text: str, scene_nums: list) -> list:
+    """통독 점검 결과의 [위반] 줄 가운데 이 비트의 씬에 해당하는 것만 뽑는다."""
+    nums = set(int(n) for n in (scene_nums or []))
+    m = _re_v23.search(r"\[위반\](.*?)(?=\n\[(?:주인공 행동|확정 사실 대조|신규|다시 쓸 씬)\]|\Z)",
+                       review_text or "", _re_v23.S)
+    block = m.group(1) if m else (review_text or "")
+    out = []
+    for line in block.split("\n"):
+        line = line.strip().lstrip("-•· ").strip()
+        mm = _re_v23.match(r"S#\s*(\d+)", line)
+        if mm and int(mm.group(1)) in nums:
+            out.append(line)
+    return out
+
+
+def build_episode_review_prompt(
+    script_text: str, ep_num: int, plan_head: dict = None,
+    fact_ledger: str = "", locked_block: str = "",
+    gap_block: str = "", speech_rules: str = "",
+    author_storyline: str = "", cross_cut_note: str = "",
+) -> str:
+    """★ v2.3.8 — 통독 점검. 집필과 다른 호출에서, 원고와 규칙만 보고 위반 문장을 옮겨 적게 한다.
+    집필 때의 내부 메모는 주지 않는다 (같은 호출의 자체 점검은 전부 '통과'로 적혔다)."""
+    plan_head = plan_head or {}
+    head_lines = []
+    if plan_head.get("pov"):
+        head_lines.append(f"- 주인공(POV): {plan_head['pov']}")
+    if plan_head.get("goal"):
+        head_lines.append(f"- 에피소드 목표: {plan_head['goal']}")
+    if plan_head.get("obstacle"):
+        head_lines.append(f"- 막는 힘: {plan_head['obstacle']}")
+    if plan_head.get("withheld"):
+        head_lines.append(f"- 마지막 씬 전에는 말하지 않는 정보: {plan_head['withheld']}")
+    head_block = "\n".join(head_lines) or "(씬 플랜 머리말 없음)"
+    return f"""아래는 시리즈 EP{ep_num}의 대본 초고 전문이다. 처음부터 끝까지 읽고, 규칙을 어긴 곳을 찾아 **문장을 그대로 옮겨 적어라**.
+
+너는 이 원고를 쓰지 않았다. 통과시키는 것이 일이 아니라 찾아내는 것이 일이다.
+'있는가 없는가'로 답하지 않는다. 해당하는 문장을 전부 옮겨 적는다. 정말 하나도 없을 때만 '없음'이라고 쓴다.
+
+══ 이 회의 설계 ══
+{head_block}
+
+{f"══ 고정 항목 (작가가 잠근 것) ══{chr(10)}{locked_block}" if locked_block else ""}
+{f"══ 작가가 아직 정하지 않은 빈칸 ══{chr(10)}{gap_block}" if gap_block else ""}
+{f"══ 확정 사실 표 (집필 중 누적) ══{chr(10)}{fact_ledger}" if fact_ledger else ""}
+{f"══ 인물 말투 규칙 ══{chr(10)}{speech_rules}" if speech_rules else ""}
+{f"══ 작가 스토리라인 (이 회) ══{chr(10)}{author_storyline}" if author_storyline else ""}
+{f"══ 교차 편집 지시 ══{chr(10)}{cross_cut_note}" if cross_cut_note else ""}
+
+══ 대본 초고 ══
+{script_text}
+
+══ 점검 항목 ══
+[지문] 화면에 보이지도 들리지도 않는 문장: 인물의 속마음, 기억, 추측, 질문, 작가의 설명, 감정의 이름.
+  (예: "그가 쐈는가.", "대사는 없다.", "그가 본 것과 기록이 맞지 않는다.", "~에서 돌아온 얼굴이다.")
+[반복 설명] 방금 화면으로 보여 준 것을 인물이 대사로 다시 설명하는 곳.
+[사전 노출] '마지막 씬 전에는 말하지 않는 정보'를 앞 씬의 대사·지문·화면이 미리 말하거나 암시하는 곳.
+[확정 사실] 주소·지명, 날짜와 시각, 부상 부위, 차량, 숫자, 소품의 위치가 씬마다 다르게 쓰인 곳. 날짜가 거꾸로 가는 곳.
+[고정 위반] 고정 항목(횟수가 정해진 소품·대사·숫자, 금지된 사건)을 어긴 곳.
+[신규] 작가 스토리라인과 고정 항목에 없는 사건·인물·원인. 그 가운데 인과를 바꾸는 것(총격, 새 범인, 새 감시자, 회수 없는 떡밥).
+[인물 말투] 말투 규칙을 어기는 대사. 서로 다른 인물이 같은 말투로 말하는 곳.
+[실명] 실제 방송사·신문사·기관장의 이름.
+[교차 편집] 교차 편집으로 지시된 장면을 한 장소씩 차례로 쓴 곳.
+[서식] INSERT가 [/INSERT]로 닫히지 않은 곳, 인물명과 대사의 서식이 다른 씬과 다른 곳.
+[주인공 행동] 비트마다 주인공이 얻으려 한 것 / 막은 것 / 결과를 한 줄씩. 셋 중 하나라도 적을 수 없으면 '행동 없음'.
+
+══ 출력 형식 (이 형식 그대로. 머리말·맺음말 없이) ══
+[위반]
+S#번호 | 항목 | "원고의 문장 그대로" | 고칠 방향 한 줄
+S#번호 | 항목 | "..." | ...
+(한 줄에 하나. 씬 번호 순서로. 같은 씬에 여러 개면 여러 줄.)
+
+[주인공 행동]
+Beat 0 | 원하는 것: ... / 막은 것: ... / 결과: ...
+Beat 1 | ...
+(행동이 없으면 'Beat n | 행동 없음 — 이 비트에서 주인공은 무엇을 하고 있는가 한 줄')
+
+[확정 사실 대조]
+항목 | 원고에 나온 값들(씬 번호) | 일치 또는 불일치
+
+[신규]
+S#번호 | 무엇이 새로 생겼는가 | 인과를 바꾸는가 (예/아니오)
+
+[다시 쓸 씬]
+Beat n: S#a, S#b (위반이 있는 씬만. 비트별로 한 줄)
+
+한국어로. 옮겨 적는 문장은 원고의 글자 그대로."""
+
+
+def build_fix_beat_prompt(
+    beat_text: str, findings: list, ep_num: int, beat_num: int,
+    fact_ledger: str = "", locked_block: str = "",
+    character_block: str = "", plan_section: str = "",
+    plan_head: dict = None, extra_instruction: str = "",
+) -> str:
+    """★ v2.3.8 — 통독 점검에서 걸린 씬만 고쳐 쓴다. 걸리지 않은 씬은 그대로 둔다."""
+    plan_head = plan_head or {}
+    body, memo = split_beat_text(beat_text)
+    finding_lines = "\n".join(f"- {f}" for f in (findings or [])) or "(점검에서 걸린 문장 없음)"
+    withheld = plan_head.get("withheld", "")
+    return f"""[TASK] EP{ep_num} Beat {beat_num} — 통독 점검에서 걸린 곳만 고쳐 쓴다.
+
+{LOCKED_SYSTEM_RULES if locked_block else ""}
+{locked_block}
+
+[통독 점검에서 걸린 문장 — 이것을 고친다]
+{finding_lines}
+{f"{chr(10)}[추가 지시]{chr(10)}{extra_instruction.strip()}" if extra_instruction and extra_instruction.strip() else ""}
+
+{f"[이 비트의 씬 플랜 — 씬 설계 카드]{chr(10)}{plan_section}" if plan_section else ""}
+{f"[확정 사실 표 — 이 값과 다르게 쓰지 않는다]{chr(10)}{fact_ledger}" if fact_ledger else ""}
+{f"[마지막 씬 전에는 말하지 않는 정보]{chr(10)}{withheld}" if withheld else ""}
+{f"[캐릭터 — 말투]{chr(10)}{character_block}" if character_block else ""}
+
+[현재 원고 — 본문]
+{body.strip()}
+
+[고쳐 쓰는 규칙]
+1. 위에 걸린 문장이 있는 씬만 고친다. 걸리지 않은 씬은 한 글자도 바꾸지 않고 그대로 옮긴다.
+2. 속마음·설명 지문은 지우거나, 카메라에 찍히는 것(화면 문구, 소품, 인물의 행동)으로 바꾼다. 바꿀 수 없으면 지운다.
+3. 확정 사실 표와 다른 값은 표의 값으로 고친다.
+4. 미리 말한 정보는 그 대사나 지문을 지운다. 지운 자리를 다른 설명으로 채우지 않는다.
+5. 씬 번호, 씬 순서, 씬 헤딩은 유지한다. 새 씬을 만들지 않는다. 새 사건·새 인물을 넣지 않는다.
+6. 기획안에 없는 사건(총격, 감시자 등)으로 걸린 곳은 그 사건을 지우고, 씬 플랜에 적힌 대로만 쓴다.
+7. 서식은 한국 표준 시나리오 서식. '인물명[탭][탭]대사'. INSERT는 'INSERT — 제목' / 내용 / '[/INSERT]' 순서.
+
+[OUTPUT]
+원래의 비트 헤더부터 비트 본문 전문을 출력한다 (고친 씬 + 그대로 둔 씬 모두).
+마지막에 --- 후 내부 메모:
+- 비트 요약 1줄
+- 고친 곳: S#번호 — 무엇을 어떻게 고쳤는가 (한 줄씩)
+그리고 맨 끝에 아래 표를 갱신해서 붙인다 (값이 바뀌지 않았으면 그대로).
+{fact_ledger if fact_ledger else FACT_LEDGER_FORMAT.format(ep=ep_num, beat=beat_num)}
+""".strip()
+
+
+
 def check_season_arc(season_arc: str, num_episodes: int) -> dict:
     """시즌 아크가 끝까지 쓰였는지 검사한다."""
     season_arc = season_arc or ""
@@ -2514,6 +2869,9 @@ def check_episode_plan(episode_plan: str) -> dict:
         "has_footer": has_footer,
         "has_storyline_map": "사건 배분표" in episode_plan,   # ★ v2.3.4 (정보용)
         "has_fidelity_audit": "충실도 검수" in episode_plan,  # ★ v2.3.4 (정보용)
+        "head": extract_plan_head(episode_plan),               # ★ v2.3.8 (정보용)
+        "protagonist_line": check_protagonist_line(episode_plan),  # ★ v2.3.8 (정보용)
+        "gaps": parse_plan_gaps(episode_plan),                  # ★ v2.3.8 (정보용)
         "ok": (not missing_beats) and dialogue_lines <= 12 and has_footer,
     }
 
@@ -3018,6 +3376,7 @@ def build_episode_plan_prompt(
     ep_num: int, num_episodes: int, duration: int, genre: str,
     prev_episode_plan: str = "", prev_episode_last_scene: str = "",
     locked_block: str = "",
+    author_decisions: str = "",  # ★ v2.3.8 — 빈칸에 대한 작가 결정
 ) -> str:
     gr = _genre_text(genre)
     ep_beats = _format_episode_beats()
@@ -3115,7 +3474,7 @@ def build_episode_plan_prompt(
             f"[작가 스토리라인 준수 규칙]\n"
             f"- 위 스토리라인에 적힌 사건은 하나도 빠짐없이, 적힌 순서대로 씬에 배치한다.\n"
             f"- 스토리라인에 따옴표로 적힌 대사와 소품·숫자·장소는 그대로 쓴다.\n"
-            f"- 스토리라인에 없는 사건은 '연결에 꼭 필요한 씬'만 추가한다. 새 사건·새 인물로 방향을 바꾸지 않는다.\n"
+            f"- 스토리라인에 없는 씬은 '연결 씬'과 '극화 씬'(아래 v2.3.8 규칙)만 추가한다. 새 사실·새 인물로 방향을 바꾸지 않는다.\n"
             f"- 시즌 아크와 작가 스토리라인이 어긋나면 작가 스토리라인을 따른다.\n"
         )
 
@@ -3123,7 +3482,7 @@ def build_episode_plan_prompt(
     plan_contract_block = (
         f"\n[★★ v2.3.0 — 씬 플랜 출력 계약 — 위반 시 실패]\n"
         f"- 씬 플랜은 설계 문서다. 대본을 쓰지 않는다.\n"
-        f"- 씬 하나는 헤딩 1줄 + 요약 2~3줄이다. 요약에는 '누가 무엇을 하려 하는가 / 무엇이 막는가 / 씬이 끝날 때 무엇이 달라져 있는가'를 쓴다.\n"
+        f"- 씬 하나는 헤딩 1줄 + 씬 설계 카드다 (아래 v2.3.8 형식). 카드의 각 줄은 한 문장이다.\n"
         f"- '인물 : 대사' 형식의 대사 줄을 쓰지 않는다. 지문 문단을 쓰지 않는다.\n"
         f"  꼭 필요한 대사는 작가 스토리라인에 적힌 대사에 한해, 요약 안에 따옴표로 한 줄만 인용한다.\n"
         f"- Cold Opening(Beat 0)부터 Beat 7까지 여덟 비트를 전부 쓴다. 앞 비트를 자세히 쓰느라 뒤 비트를 생략하지 않는다.\n"
@@ -3131,10 +3490,9 @@ def build_episode_plan_prompt(
         f"- 마지막 점검 목록(씬 수, 비트별 구조 유형, Plant/Payoff, 장면화 체크)까지 출력해야 완성이다.\n"
         f"\n[★★ v2.3.3 — 충실도 규칙 — 「왕게임」 EP1 플랜 실측에서 나온 오류 유형]\n"
         f"- 작품 제목은 '{inputs.get('title', '')}'이다. 타이틀 카드와 문서 제목에 이 표기를 그대로 쓴다.\n"
-        f"- 목표 씬 수는 상한이다. 채워야 할 분량이 아니다. 작가 스토리라인의 사건을 모두 배치하고도\n"
-        f"  씬이 모자라면 모자란 채로 둔다. 분량을 채우려고 현장 재방문, 혼자 생각하는 씬,\n"
-        f"  같은 정보를 다시 확인하는 씬, 다음 회 사건의 예고 씬을 지어내지 않는다.\n"
-        f"  씬이 더 필요하면 작가 스토리라인의 큰 사건 하나를 여러 씬으로 나눈다.\n"
+        f"- 목표 씬 수는 상한이다. 채워야 할 분량이 아니다. 분량을 채우려고 혼자 생각하는 씬,\n"
+        f"  같은 정보를 다시 확인하는 씬, 다음 회 사건의 예고 씬, 인물을 소개만 하는 씬을 지어내지 않는다.\n"
+        f"  씬은 두 곳에서만 나온다: 작가 스토리라인의 사건, 그리고 주인공이 에피소드 목표를 쫓는 극화 씬(v2.3.8).\n"
         f"- 작가 스토리라인의 사건 순서가 곧 비트 순서다. 사건을 여덟 비트에 고르게 나눈다.\n"
         f"  앞 비트에 몰아 쓰고 뒤 비트를 가공 씬으로 채우지 않는다. 스토리라인의 마지막 사건이 Beat 7의 마지막 씬이다.\n"
         f"- 스토리라인에 적힌 사실을 반대로 쓰지 않는다 (예: '이름이 뜬다'를 '기록 없음'으로).\n"
@@ -3149,8 +3507,54 @@ def build_episode_plan_prompt(
         f"  기획 자료의 인물 이력과 세계관 연표에서 확인하고 쓴다.\n"
         f"- 스토리라인이 '비워 둔다 / 모른다 / 본 적 없다'고 적은 상태를 이 회 안에서 채우거나 해소하지 않는다.\n"
         f"- 스토리라인이 정한 '처음 알게 되는 순간'보다 앞서, 인물이 그 사실을 보거나 듣는 씬을 만들지 않는다.\n"
-        f"- 스토리라인에 근거가 없는 씬은 '연결 씬'이다. 연결 씬은 회당 다섯 개를 넘기지 않고,\n"
+        f"- 스토리라인에 근거가 없는 씬은 '연결 씬'이거나 '극화 씬'이다. 연결 씬은 회당 다섯 개를 넘기지 않고,\n"
         f"  새 사건을 일으키지 않는다 (이동, 도착, 기다림처럼 앞뒤 사건을 잇는 일만 한다).\n"
+    )
+    # ★ v2.3.8 — 사실과 극화를 구분한다 (「왕게임」 EP1 v1.0 검토: 사건은 다 썼는데 주인공이 하는 일이 없었다)
+    _decision_block = ""
+    if author_decisions and author_decisions.strip():
+        _decision_block = (
+            f"\n<작가 결정>\n{author_decisions.strip()}\n</작가 결정>\n"
+            f"→ 위는 작가가 빈칸에 대해 정한 사실이다. 그대로 쓴다. 이 항목은 [빈칸 목록]에 다시 올리지 않는다.\n"
+        )
+    dramatize_block = (
+        f"\n[★★ v2.3.8 — 사실과 극화 — 이 플랜의 핵심 규칙]\n"
+        f"사실 = 무슨 일이 있었는가 (누가 죽였는가, 어떻게 들어왔는가, 물증이 어디로 갔는가, 누가 언제 무엇을 아는가). 작가의 몫이다.\n"
+        f"극화 = 그 사실을 인물이 어떻게 얻으려 하고 무엇에 막히는가. 이 플랜의 몫이다.\n"
+        f"\n(가) 사실은 지어내지 않고 알린다.\n"
+        f"- 기획 자료에 없는 원인·절차·범행 방법·물증 처리·인물이 필요해지면 만들어 넣지 않는다. 맨 끝의 [빈칸 목록]에 적는다.\n"
+        f"- 그 씬의 카드에는 화면에 보이는 결과까지만 쓰고 원인은 비워 둔다 (예: '쓰러진다. 이유는 화면에 나오지 않는다').\n"
+        f"- 총격, 새 범인, 새 감시자, 회수할 곳이 없는 떡밥처럼 줄거리의 인과를 바꾸는 사건은 어떤 경우에도 만들지 않는다.\n"
+        f"- 빈칸을 찾을 때 묻는 질문: 죽음과 범행마다 — 시신은 누가 발견하는가 / 흉기·탄환·탄피는 어디로 갔는가 /\n"
+        f"  감식과 부검은 무엇을 내놓는가 / 범인은 어떻게 오고 떠나는가. 인물의 이동마다 — 수배·출국 금지·신분 없음 같은\n"
+        f"  조건이 있는 인물이 국경과 검문을 어떻게 지나는가 / 다친 인물은 어디를 다쳤고 며칠 뒤에 움직이는가.\n"
+        f"  인물이 의식을 잃거나 사라지거나 죽는데 기획 자료에 이유가 없으면 빈칸이다.\n"
+        f"\n(나) 극화는 이 플랜이 한다.\n"
+        f"- 스토리라인의 문장은 결과다. '파견된다', '통보받는다', '커피를 건넨다'를 그대로 씬으로 옮기지 않는다.\n"
+        f"  그 자리에서 누가 무엇을 얻으려 하고, 무엇이 막고, 어떤 수를 쓰고, 끝에 무엇이 바뀌는지를 먼저 정한다.\n"
+        f"- 머리말에 '에피소드 목표'를 한 문장으로 세운다. 주인공이 이번 회에 얻으려는 구체적인 것(물건, 사람, 기록, 자리)이다.\n"
+        f"  스토리라인의 마지막 사건(클리프행어)이 그 목표에 대한 답이 되도록 세운다. 감정이나 깨달음은 목표가 아니다.\n"
+        f"- 사건 배분표의 사건마다 유형을 붙인다: 추구(주인공이 얻으려 행동하고 막힌다) / 적대(적대자가 주인공의 길을 막거나 판을 바꾼다) /\n"
+        f"  통보(주인공이 듣기만 한다) / 소개(인물이 처음 나와 특징을 보인다) / 심기(뒤에 회수할 것을 놓는다).\n"
+        f"- Beat 1부터 Beat 7까지, 비트마다 주인공의 추구 씬이 하나 이상 있게 한다. 스토리라인에 추구 사건이 없는 비트에는\n"
+        f"  '극화 씬'을 만든다: 주인공이 에피소드 목표를 얻으려고 직접 찾아가고, 묻고, 뒤지고, 부탁하고, 버티는 씬이다.\n"
+        f"  적대자만 나오는 비트는 둘 수 있지만, 추구 씬이 없는 비트가 둘 이상 이어지면 안 된다.\n"
+        f"- 극화 씬의 재료는 기획 자료에 이미 있는 인물·장소·소품·비밀·다음 회 사건의 원인에서만 꺼낸다. 헤딩에 [극화]라고 표시한다.\n"
+        f"- 극화 씬은 스토리라인의 사실을 바꾸지 않는다. 스토리라인이 '아직 모른다'고 한 것은 이 회에서 알아내지 못한다.\n"
+        f"  주인공은 막히거나, 절반만 얻거나, 고쳐진 것을 얻는다. 다음 회 이후의 사건과 대표 장면을 당겨 쓰지 않는다.\n"
+        f"- 극화 씬이 다음 회 이후의 전제를 건드리면(주인공이 무엇을 보았다, 누구를 만났다) [빈칸 목록]에 '극화 확인'으로 적는다.\n"
+        f"- 소개 사건은 단독 씬으로 쓰지 않는다. 주인공의 추구 씬이나 적대 씬 안에서 그 인물이 등장하게 한다\n"
+        f"  (예: 새 동료는 '인사를 건네는 사람'이 아니라 '주인공이 권한이 없어 못 여는 문서를 자기 계정으로 열어 주는 사람'으로 나온다).\n"
+        f"- 통보 사건은 주인공이 찾아가서 알아내는 형태로 바꿀 수 있는지 먼저 본다. 가만히 듣는 통보는 한 회에 두 번을 넘기지 않는다.\n"
+        f"- 추구 씬과 적대 씬의 '수'에는 시도가 두 번 이상 들어간다 (첫 시도 → 막힘 → 다른 수). 한 번 묻고 물러나는 씬은 추구가 아니다.\n"
+        f"- 정보는 계단으로 올린다. 주인공이 쫓는 것에 대한 답이 씬마다 한 칸씩 좁혀지거나 뒤집히게 배치한다.\n"
+        f"- '마지막 씬 전에는 말하지 않는 정보'를 머리말에 적는다. 클리프행어가 드러내는 정보다. 어느 씬의 카드에도 미리 적지 않는다.\n"
+        f"- 교차 편집으로 지시된 장면은 한 묶음으로 지정한다: '교차 편집 묶음: S#a~S#b — 오가는 횟수 / 마지막에 맞물리는 동작 셋'.\n"
+        f"- 여러 날에 걸친 회는 씬 헤딩 괄호에 날짜를 적는다 (기준 사건 이튿날, 사흘째 등). 한 비트 안에서 날짜가 거꾸로 가지 않는다.\n"
+        f"- 소품 규약은 '늘 지니는 것'과 '사건이 되는 장면'을 구분해 읽는다. 사건이 되는 장면이 뒤 회차라고 해서\n"
+        f"  인물이 늘 지니는 것까지 화면에서 지우지 않는다.\n"
+        f"- 실제 방송사·신문사·기관장의 이름을 쓰지 않는다.\n"
+        f"{_decision_block}"
     )
     # ★ v2.3.4 — 씬을 쓰기 전에 작가 스토리라인의 사건을 비트에 먼저 배분하게 한다
     storyline_map_block = ""
@@ -3158,10 +3562,13 @@ def build_episode_plan_prompt(
         storyline_map_block = (
             "**[작가 스토리라인 사건 배분표]** (씬을 쓰기 전에 이 표부터 작성한다)\n"
             "작가 스토리라인의 문장을 처음부터 끝까지 순서대로, 하나도 빼지 않고 한 줄씩 옮긴다.\n"
-            "각 줄에 그 사건을 둘 비트를 적는다. 씬은 이 표에서만 나온다.\n"
-            "1. (스토리라인 문장 요지) → Beat 0\n"
-            "2. (스토리라인 문장 요지) → Beat 1\n"
-            "...\n\n"
+            "각 줄에 그 사건을 둘 비트와 유형을 적는다. 추구·적대 사건은 '원하는 것 / 막는 것 / 끝에 바뀌는 것'을 적는다.\n"
+            "통보·소개·심기 사건은 그 칸이 빈다. 그 빈칸이 진단이다 — '극화'에 이 사건을 어느 추구 씬 안에 넣을지 적는다.\n"
+            "1. (스토리라인 문장 요지) → Beat 0 | 유형: 추구 | 원하는 것: … / 막는 것: … / 바뀌는 것: …\n"
+            "2. (스토리라인 문장 요지) → Beat 1 | 유형: 소개 | 극화: (어느 추구·적대 씬 안에서 등장시키는가)\n"
+            "...\n"
+            "표 끝에 한 줄: 유형별 개수 — 추구 0 / 적대 0 / 통보 0 / 소개 0 / 심기 0. "
+            "그리고 추구 사건이 없는 비트와, 그 비트에 둘 극화 씬의 내용.\n\n"
         )
 
     return f"""아래 시즌 아크와 기획 자료를 바탕으로 **EP{ep_num}의 씬 플랜**을 작성하라.
@@ -3190,6 +3597,7 @@ def build_episode_plan_prompt(
 
 분량: {duration}분, 씬 수: {target['scenes']}, 비트당: {target['beat_scenes']}
 {plan_contract_block}
+{dramatize_block}
 {key_event_block}
 
 [씬 다양성 — 에피소드를 지루하지 않게 채우는 핵심]
@@ -3259,20 +3667,29 @@ EP1~EP8 전체에서 같은 비트 유형이 특정 비트 번호에 고정되�
 **에피소드 질문**: [이 회에서 열리는 질문]
 **POV 인물**: [이번 회의 주인공]
 **클리프행어 유형**: [유형 + 구체 내용]
+**에피소드 목표**: [주인공이 이번 회에 얻으려는 구체적인 것 — 한 문장]
+**막는 힘**: [그것을 못 얻게 하는 사람이나 조건]
+**마지막 씬 전에는 말하지 않는 정보**: [클리프행어가 드러내는 정보]
 
 {storyline_map_block}[Beat 0 — Cold Opening]
-S#1. INT./EXT. 장소 — 시간 | [A]/[B]/[C]/[BR]/[CUT] | 인물 | Hook
-  요약 (2~3줄 — 대사 줄·지문 문단 금지)
-S#2. ...
+S#1. INT./EXT. 장소 — 시간 (날짜) | [A]/[B]/[C]/[BR]/[CUT] | 인물 | 유형: 추구/적대/통보/소개/심기 | Hook
+- 원하는 것: (누가 무엇을 얻으려 하는가)
+- 막는 것: (누가, 무엇이)
+- 수: (첫 시도 → 막힘 → 다른 수)
+- 끝에 바뀌는 것: (씬이 끝날 때 달라져 있는 것 — 정보, 관계, 위치)
+S#2. ... | 유형: 심기 | ...
+- 화면: (심기·호흡·컷어웨이 씬은 이 한 줄만. 보이는 것 1~2문장)
 
 [Beat 1 — Act 1 Setup]
-S#3. 장소 — 시간 | [A] | 인물 | Hook/Punch
-  요약
+S#3. 장소 — 시간 | [A] | 인물 | 유형: 추구 | [극화] | Hook/Punch
+- 원하는 것 / 막는 것 / 수 / 끝에 바뀌는 것 (네 줄)
 ...
 
 [Beat 7 — Act 3 + Cliffhanger]
-S#마지막. 장소 — 시간 | [A] | 인물 | ★Punch=클리프행어
-  요약 + 클리프행어 상세
+S#마지막. 장소 — 시간 | [A] | 인물 | 유형: 추구 | ★Punch=클리프행어
+- 네 줄 + 클리프행어 상세
+
+(카드에 대사 줄·지문 문단을 쓰지 않는다. 네 줄이 채워지지 않는 추구·적대 씬은 씬이 아니다 — 다른 씬에 합치거나 유형을 바꾼다.)
 
 ---
 마지막에:
@@ -3287,9 +3704,18 @@ S#마지막. 장소 — 시간 | [A] | 인물 | ★Punch=클리프행어
 - 기능적 조연 목록
 - 비밀 경제 현황: 터진 비밀 / 새로 생긴 비밀 / 유지 중인 비밀
 - ★ A-Story 핵심 사건 장면화 체크: 이 회 시즌 아크 A-Story의 각 사건 → 대응 S#번호 (누락 0건 확인)
+- ★ 주인공 행동선: B1=S#? B2=S#? … B7=S#? (비트별 추구 씬 번호. 없으면 '없음'과 이유. 없음이 둘 이상 이어지면 안 된다)
+- ★ 극화 씬 목록: S#번호 — 기획 자료의 어느 항목에서 재료를 꺼냈는가
+- ★ 정보의 계단: 주인공이 쫓는 것에 대한 답이 씬마다 어떻게 좁혀지는가 (S# → S# → 마지막 씬)
 - ★ 충실도 검수: ① 사건 배분표의 각 줄 → 대응 S# (빠진 줄 0건) ② 연결 씬 번호와 사유 (다섯 개 이하)
   ③ 인물이 아직 모르는 정보를 쓴 씬 0건 ④ 공개 순서보다 먼저 드러낸 비밀 0건
   ⑤ 과거 장면의 기관·소속이 그 시점과 맞는가 ⑥ 횟수가 정해진 소품·대사·숫자의 사용 횟수
+
+
+맨 끝에 반드시:
+**[빈칸 목록]**
+[빈칸] 종류(원인 없음 / 절차 없음 / 물증 미처리 / 회수 없음 / 사건 부족 / 극화 확인) / 어느 씬 / 왜 필요한가 / 후보 ① … ② … ③ … (기획 자료의 어느 항목에서 꺼냈는지)
+(한 줄에 하나. 후보는 기획 자료에 이미 있는 인물·비밀·복선에서만 만든다. 빈칸이 없으면 '[빈칸 목록] 없음'.)
 
 한국어로. 설계 문서의 문장으로 간결하게 쓴다. 대본 문장으로 쓰지 않는다."""
 
@@ -3310,13 +3736,21 @@ def build_write_episode_beat_prompt(
     season_expression_db: dict = None,  # v2.0 신규
     is_first_beat_of_episode: bool = False,  # ★ v2.0.8 신규
     world_setting: str = "",  # ★ v2.0.9 신규 — 세계관/스케일 주입
-    character_extras: str = "",  # ★ v2.3.0 신규 — 확장 인물·직업팩·시대팩 (바이블과 분리 전달)
+    character_extras: str = "",  # ★ v2.3.0 신규 — 확장 인물·직업팩·시대팩 (바이블과 분리 전달),
+    author_decisions: str = "",  # ★ v2.3.8 — 빈칸에 대한 작가 결정
+    open_gaps: list = None,      # ★ v2.3.8 — 작가가 아직 정하지 않은 빈칸
 ) -> str:
     gr = _genre_text(genre)
     genre_enforcement = get_genre_enforcement(genre)
     essence_check = get_essence_check(genre)
     beat_info = EPISODE_BEATS[beat_num] if beat_num < len(EPISODE_BEATS) else EPISODE_BEATS[-1]
     target = get_scene_target(duration)
+    # ★ v2.3.8 — 기준 원고가 대본이면 씬당 평균 글자 수를 재서 알려 준다
+    _ref_avg = reference_scene_average(inputs.get("style_reference", ""))
+    ref_len_line = (
+        f"\n   - 참고: 작가의 기준 원고는 씬당 평균 {_ref_avg:,}자다. 추구·적대 씬은 이보다 짧지 않게 쓴다."
+        if _ref_avg else ""
+    )
 
     # ★ v2.3.0 — 이 비트의 씬 플랜 구간 (인물 선별·집필 범위 지정에 사용)
     beat_plan_section = extract_beat_plan_section(episode_plan, beat_num)
@@ -3339,7 +3773,7 @@ def build_write_episode_beat_prompt(
         "\n[★★ v2.3.6 — 마지막 규칙 두 가지 — 「왕게임」 EP1 Beat 0 초고 실측]\n"
         "\n(1) 씬은 씬 플랜 요약에 적힌 데서 끝난다.\n"
         "- 요약의 마지막 사건이 일어나면 그 씬을 끝낸다. 그 뒤에 이어질 통화, 출발, 이동, 결심을 덧붙이지 않는다.\n"
-        "- 요약에 없는 인물 간 대화를 새로 만들어 사건을 진행시키지 않는다.\n"
+        "- 씬 설계 카드에 없는 새 사건을 만들지 않는다. 카드의 '수'(시도 → 막힘 → 다른 수)를 장면으로 펼치는 대화는 써야 한다.\n"
     )
     if _next_first_scene:
         final_rules_block += (
@@ -3368,6 +3802,80 @@ def build_write_episode_beat_prompt(
         "- 한 대화 안에서 같은 인물의 지시가 서로 어긋나지 않게 쓴다.\n"
         "- 서술자의 짐작이나 예고를 쓰지 않는다 ('스무 살이 넘었을까.', '한지석이 먹을 것이다.').\n"
         "- 씬 플랜에 없는 감시자, 미행, 수상한 불빛 같은 새 떡밥을 만들지 않는다.\n"
+    )
+    # ★ v2.3.8 — 씬 설계 카드를 장면으로 / 말하지 않는 정보 / 빈칸 / 확정 사실
+    _plan_head = extract_plan_head(episode_plan)
+    _types = plan_scene_types(episode_plan)
+    _beat_nums = plan_beat_scene_numbers(episode_plan).get(beat_num, [])
+    _type_lines = [f"S#{n}={_types.get(n)}" for n in _beat_nums if _types.get(n)]
+    final_rules_block += (
+        "\n(3) 씬 설계 카드를 장면으로 쓴다 — 받아 적지 않는다.\n"
+        "- 카드의 네 줄(원하는 것 / 막는 것 / 수 / 끝에 바뀌는 것)이 전부 화면에서 일어나야 한다.\n"
+        "- 추구 씬과 적대 씬에서 인물은 한 번 묻고 물러나지 않는다. 첫 시도가 막히면 다른 수를 쓴다\n"
+        "  (돌려 묻는다, 다른 것을 내민다, 버틴다, 상대의 약한 곳을 건드린다). 막는 쪽도 이유와 수가 있다.\n"
+        "- 씬은 '끝에 바뀌는 것'이 화면에 보인 순간 끝난다. 그 전에 끝내지도, 그 뒤로 늘이지도 않는다.\n"
+        "- 분량은 인물이 부딪히는 횟수에서 나온다. 설명 대사, 속마음 지문, 인물 소개로 늘리지 않는다.\n"
+        "- 인물은 자기 말투로 말한다. 지시를 직접 말하지 않는 인물은 끝까지 직접 말하지 않는다.\n"
+        "- 방금 화면으로 보여 준 것을 인물이 대사로 다시 설명하지 않는다.\n"
+    )
+    if _type_lines:
+        final_rules_block += "- 이번 비트의 씬 유형: " + ", ".join(_type_lines) + "\n"
+    if _plan_head.get("goal"):
+        final_rules_block += (
+            f"- 에피소드 목표: {_plan_head['goal']}\n"
+            + (f"  막는 힘: {_plan_head['obstacle']}\n" if _plan_head.get("obstacle") else "")
+            + "  주인공이 나오는 씬에서 그는 이것을 얻으려 움직인다.\n"
+        )
+    if _plan_head.get("withheld") and beat_num < 7:
+        final_rules_block += (
+            "\n(4) 마지막 씬 전에는 말하지 않는 정보.\n"
+            f"- {_plan_head['withheld']}\n"
+            "- 이 정보를 이번 비트의 대사, 지문, 화면 문구로 말하거나 암시하지 않는다. 인물이 그것을 확인하자고 권하는 대사도 쓰지 않는다.\n"
+        )
+    elif _plan_head.get("withheld"):
+        final_rules_block += (
+            "\n(4) 마지막 씬에서 드러나는 정보.\n"
+            f"- {_plan_head['withheld']}\n"
+            "- 마지막 씬에서, 화면으로 드러낸다. 인물의 속마음이나 질문으로 풀이하지 않는다. 드러난 순간 끝낸다.\n"
+        )
+    _gap_lines = [g for g in (open_gaps or []) if g and g.strip()]
+    if _gap_lines or (author_decisions and author_decisions.strip()):
+        final_rules_block += "\n(5) 빈칸은 채우지 않는다.\n"
+        if author_decisions and author_decisions.strip():
+            final_rules_block += (
+                "- 아래는 작가가 정한 사실이다. 그대로 쓴다.\n"
+                + "".join(f"  · {ln.strip()}\n" for ln in author_decisions.strip().split("\n") if ln.strip())
+            )
+        if _gap_lines:
+            final_rules_block += (
+                "- 아래는 작가가 아직 정하지 않은 빈칸이다. 원인·방법·범인을 지어내지 않는다.\n"
+                "  그 대목은 화면에 보이는 결과까지만 쓴다 (쓰러진다, 지나간다, 사라져 있다). 후보 가운데 하나를 골라 쓰지도 않는다.\n"
+                + "".join(f"  · {g.strip()[:300]}\n" for g in _gap_lines[:12])
+            )
+    else:
+        final_rules_block += (
+            "\n(5) 기획 자료와 씬 플랜에 없는 원인·절차·인물·사건이 필요해지면 만들어 넣지 않는다.\n"
+            "- 그 대목은 화면에 보이는 결과까지만 쓰고, 내부 메모의 [신규]에 무엇이 비어 있는지 적는다.\n"
+        )
+    _ledger = latest_fact_ledger(inputs.get("_episode_beats", {}) or {}, ep_num, beat_num)
+    final_rules_block += "\n(6) 확정 사실 — 앞에서 정해진 값과 다르게 쓰지 않는다.\n"
+    if _ledger:
+        final_rules_block += (
+            f"{_ledger}\n"
+            "- 위 표의 주소, 날짜와 시각, 부상 부위, 차량, 숫자, 누가 무엇을 아는지를 그대로 쓴다.\n"
+            "- 값이 바뀌어야 하면 바뀌는 이유가 화면에 나와야 한다.\n"
+        )
+    else:
+        final_rules_block += "- 이 비트가 처음 정하는 주소, 날짜와 시각, 부상 부위, 차량, 숫자를 메모 끝의 표에 적는다.\n"
+    final_rules_block += (
+        "- 기획 자료에 없는 지명·주소·상호를 새로 지어야 하면 한 번만 짓고 표에 적는다. 같은 곳을 다른 이름으로 부르지 않는다.\n"
+        "- 여러 날에 걸친 회는 씬 헤딩 괄호에 날짜를 적는다 (기준 사건 이튿날, 사흘째). 한 비트 안에서 날짜가 거꾸로 가지 않는다.\n"
+        "\n(7) 서식과 표기.\n"
+        "- 대사는 모든 씬에서 '인물명[탭][탭]대사' 한 줄 형식이다. 인물명과 대사를 줄을 바꿔 쓰지 않는다.\n"
+        "- 화면 문구는 'INSERT — 제목' 줄, 그다음 내용 줄, 그다음 '[/INSERT]' 줄의 순서로 쓴다.\n"
+        "- 실제 방송사·신문사·기관장의 이름을 쓰지 않는다 (자막은 '뉴스 속보'처럼 쓴다).\n"
+        "- 교차 편집 묶음으로 지정된 씬들은 한 장소를 끝까지 쓰고 넘어가지 않는다. CUT TO로 짧게 오가며 쓰고,\n"
+        "  씬 플랜에 적힌 마지막 동작들이 맞물리며 끝나게 한다.\n"
     )
 
     # ★ v2.3.0 — 캐릭터 바이블: 글자 수로 자르지 않는다.
@@ -3719,11 +4227,14 @@ def build_write_episode_beat_prompt(
 
 [분량 기준]
 1. 씬 플랜에서 Beat {beat_num}의 씬들을 찾아 전부 집필.
-2. 1씬 = 600~1000자(한국어). 200자 미만 씬은 너무 짧다. 반드시 600자 이상 쓸 것.
-   단, [BR] 호흡 씬은 200~400자도 허용. 짧지만 이미지가 강해야 한다.
-3. 비트당 총 4,000~6,000자 이상. 이 분량에 미달하면 씬이 부족하거나 너무 얇은 것이다.
-4. 1씬의 최소 구성: 지문 3~4줄 + 대사 2~4개 교환 + turn + exit hook.
-5. 대사 없이 지문만으로 끝나는 씬은 1~2개까지만 허용.
+2. ★ v2.3.8 — 분량은 씬 유형으로 정한다 (비트 전체의 글자 수로 맞추지 않는다).
+   - 추구 씬·적대 씬: 1,200~2,000자. 시도와 막힘이 두 번 이상 오간다. 대사 6~12회 교환.
+   - 통보 씬: 600~900자. 소개는 단독 씬으로 쓰지 않는다.
+   - 심기 씬·[BR] 호흡 씬·[CUT] 컷어웨이: 200~500자. 짧지만 이미지가 강해야 한다.
+   - 교차 편집 묶음 안의 조각: 150~400자씩.{ref_len_line}
+3. 분량이 모자라도 소개를 늘리거나, 설명 대사를 더하거나, 속마음 지문을 넣지 않는다.
+4. 추구·적대 씬의 최소 구성: 지문 + 대사 교환 + 판이 바뀌는 지점(turn) + exit hook.
+5. 대사 없이 지문만으로 끝나는 씬은 심기·호흡·컷어웨이 씬에 한한다.
 
 [5단계 서술 구조 — 비트 전체에 적용 (개별 씬이 아니라 비트 전체)]
 이 비트의 전체 흐름이 아래 5단계를 따라야 한다:
@@ -3848,6 +4359,8 @@ EP{ep_num} — Beat {beat_num}. {beat_info['name']}
 씬들을 순서대로 집필. 씬 사이 빈 줄 2개.
 마지막에 --- 후 내부 메모:
 - 비트 요약 1줄
+- ★ 주인공 행동: 원하는 것 / 막은 것 / 결과 (셋 중 하나라도 적을 수 없으면 '행동 없음'이라고 쓴다)
+- ★ [신규]: 기획 자료와 씬 플랜에 없는데 이 비트에서 새로 쓴 사건·인물·원인·지명 (없으면 '없음'). 각각 이유 한 줄.
 - SCOPE 검증: 씬 수 / 장소 수 / 등장 인물 수 / A:B 비중 / 시간 경과 (시작→끝)
 - 5단계 추적: ①STATUS QUO=S#? / ②EVENT=S#? / ③DECISION=S#? / ④CONSEQUENCE=S#? / ⑤NEW STATUS QUO=S#?
 - 작동한 장르 장치 목록
@@ -3870,6 +4383,9 @@ EP{ep_num} — Beat {beat_num}. {beat_info['name']}
 {essence_check}
 - ⭐ 장르 드리프트 체크: EP1의 톤과 이 비트의 톤이 같은 세계인가? (YES/NO + 1줄)
 - ⭐ fun_engine 작동: [{genre}]의 [fun_engine]이 이 비트에서 살아있는가? (YES/NO + 1줄)
+
+내부 메모의 맨 끝에 아래 표를 반드시 붙인다. 앞 비트에서 받은 표가 있으면 그 값을 모두 유지하고, 이 비트에서 새로 정해진 값을 더한다.
+{FACT_LEDGER_FORMAT.format(ep=ep_num, beat=beat_num)}
 """.strip()
 
 
