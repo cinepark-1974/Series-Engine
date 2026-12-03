@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.10 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.11 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -410,6 +410,12 @@
         대사가 들어 있는 플래시 인서트의 [/INSERT] 위치.
   [패치 AY] Opus 5 계열 설계 호출의 출력 한도를 처음부터 넉넉히 준다
         (추론만 하고 본문 없이 끝나 두 번 다시 호출하던 낭비 제거).
+★ v2.3.11 (2026-12-03) — 사람이 고쳐 쓴 EP1 원고를 엔진에 반영 + 비용
+  [패치 AZ] 프롬프트 캐시 — 비트 집필 프롬프트의 회 단위 공통부(장르·시즌 아크·작가
+        스토리라인·씬 플랜 전체)를 앞으로 모아 1시간 캐시로 보낸다. 같은 회의 두 번째
+        비트부터 그 부분은 입력 단가의 10%. 사이드바 비용 계산에 캐시 쓰기·읽기를 반영.
+  [패치 BA] 장면 예시 — 고쳐 쓴 EP1의 S#19(안산 경찰서, 시도→막힘→다른 수→작은 결과)를
+        비트 집필 프롬프트에 넣었다. 다른 작품에서는 모양만 보게 하고 내용은 가져오지 않게 했다.
 """
 
 import streamlit as st
@@ -424,7 +430,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.10":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.11":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -442,7 +448,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.10"
+_EXPECTED_BUILD = "v2.3.11"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -507,7 +513,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.10"
+ENGINE_VERSION = "v2.3.11"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -1934,7 +1940,8 @@ def _open_gaps(ep) -> list:
     return parse_plan_gaps(plan)
 
 
-def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
+def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str,
+               cache_write: int = 0, cache_read: int = 0):
     """호출 사용량을 세션에 누적한다 (사이드바 표시 + 백업 저장)."""
     log = st.session_state.get("usage_log")
     if not isinstance(log, list):
@@ -1944,6 +1951,8 @@ def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations:
         "label": label,
         "model": model,
         "in": int(in_tok),
+        "cw": int(cache_write or 0),   # ★ v2.3.11 — 캐시에 쓴 입력 토큰 (1시간 보관: 단가의 2배)
+        "cr": int(cache_read or 0),    # ★ v2.3.11 — 캐시에서 읽은 입력 토큰 (단가의 0.1배, 5.5 계열 0.05배)
         "out": int(out_tok),
         "cont": int(continuations),
         "stop": stop_reason,
@@ -1994,6 +2003,7 @@ def _collect_job(job: dict) -> str:
     _log_usage(
         job.get("label", ""), job.get("model", ""),
         job.get("in", 0), job.get("out", 0), job.get("cont", 0), job.get("stop", ""),
+        cache_write=job.get("cw", 0), cache_read=job.get("cr", 0),
     )
     st.session_state["_last_call"] = {
         "label": job.get("label", ""), "stop": job.get("stop", ""),
@@ -2172,14 +2182,20 @@ with st.sidebar:
 
     _ulog = st.session_state.get("usage_log") or []
     if _ulog:
-        _tot_in = sum(int(u.get("in", 0)) for u in _ulog)
+        _tot_in = sum(int(u.get("in", 0)) + int(u.get("cw", 0)) + int(u.get("cr", 0)) for u in _ulog)
         _tot_out = sum(int(u.get("out", 0)) for u in _ulog)
         _cost = 0.0
         _unpriced = False
         for u in _ulog:
             _price = MODEL_PRICES.get(u.get("model", ""))
             if _price:
-                _cost += int(u.get("in", 0)) * _price[0] / 1_000_000 + int(u.get("out", 0)) * _price[1] / 1_000_000
+                _rd = 0.05 if "-5-5" in (u.get("model") or "") else 0.1
+                _cost += (
+                    int(u.get("in", 0)) * _price[0]
+                    + int(u.get("cw", 0)) * _price[0] * 2
+                    + int(u.get("cr", 0)) * _price[0] * _rd
+                    + int(u.get("out", 0)) * _price[1]
+                ) / 1_000_000
             else:
                 _unpriced = True
         st.markdown("**사용량 (이 작품 누적)**")
