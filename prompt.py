@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# BLUE JEANS SERIES ENGINE v2.3.3
+# BLUE JEANS SERIES ENGINE v2.3.4
 # prompt.py — Full Version (Creator Engine v1.9 + Writer Engine v2.2 동기화)
 # © 2026 BLUE JEANS PICTURES
 #
@@ -2474,8 +2474,9 @@ def extract_beat_plan_section(episode_plan: str, beat_num: int) -> str:
     ends = [pos for pos, n in heads if pos > start and n != beat_num]
     end = min(ends) if ends else len(episode_plan)
     section = episode_plan[start:end]
-    cut = section.find("\n---\n마지막에")
-    return (section[:cut] if cut > 0 else section).strip()
+    # ★ v2.3.4 — 마지막 점검 목록이 Beat 7 구간에 딸려 들어가지 않게 자른다
+    m_end = _re_v23.search(r"\n-{3,}[ \t]*\n+(?:[#\*\s]*)마지막", section)
+    return (section[:m_end.start()] if m_end else section).strip()
 
 
 _PLAN_DIALOGUE_RE = _re_v23.compile(r"(?m)^[^\n:|#\[\-\*]{1,12}[ \t]:[ \t]\S")
@@ -2506,6 +2507,8 @@ def check_episode_plan(episode_plan: str) -> dict:
         "max_scene": max(scene_nums) if scene_nums else 0,
         "dialogue_lines": dialogue_lines,
         "has_footer": has_footer,
+        "has_storyline_map": "사건 배분표" in episode_plan,   # ★ v2.3.4 (정보용)
+        "has_fidelity_audit": "충실도 검수" in episode_plan,  # ★ v2.3.4 (정보용)
         "ok": (not missing_beats) and dialogue_lines <= 12 and has_footer,
     }
 
@@ -3137,11 +3140,24 @@ def build_episode_plan_prompt(
         f"  '이 회에 한 번'인 것은 이 플랜 전체에서 한 씬에만 배치한다.\n"
         f"- 세계관의 연표를 지킨다. 그 시점에 아직 없던 기관·직책·사건을 과거 장면에 쓰지 않는다.\n"
         f"- 다른 회차의 대표 장면·대사를 이 회에서 미리 쓰지 않는다.\n"
-        f"- 마지막 점검 목록에 [작가 스토리라인 대응표]를 넣는다. 작가 스토리라인의 문장을 처음부터\n"
-        f"  순서대로 하나씩 짧게 옮기고(앞 20자 안팎) 대응하는 S#를 적는다. 대응 씬이 없는 문장이\n"
-        f"  하나라도 있으면 플랜을 고친 뒤 출력한다. 스토리라인에 근거가 없는 씬은 '연결 씬'이라고 표시하고,\n"
-        f"  연결 씬은 회당 다섯 개를 넘기지 않는다.\n"
+        f"- 과거 장면(자막 'N년 전', 사건 이전)에서 인물의 소속·근무지·기관은 그 시점의 것이다.\n"
+        f"  기획 자료의 인물 이력과 세계관 연표에서 확인하고 쓴다.\n"
+        f"- 스토리라인이 '비워 둔다 / 모른다 / 본 적 없다'고 적은 상태를 이 회 안에서 채우거나 해소하지 않는다.\n"
+        f"- 스토리라인이 정한 '처음 알게 되는 순간'보다 앞서, 인물이 그 사실을 보거나 듣는 씬을 만들지 않는다.\n"
+        f"- 스토리라인에 근거가 없는 씬은 '연결 씬'이다. 연결 씬은 회당 다섯 개를 넘기지 않고,\n"
+        f"  새 사건을 일으키지 않는다 (이동, 도착, 기다림처럼 앞뒤 사건을 잇는 일만 한다).\n"
     )
+    # ★ v2.3.4 — 씬을 쓰기 전에 작가 스토리라인의 사건을 비트에 먼저 배분하게 한다
+    storyline_map_block = ""
+    if author_storyline:
+        storyline_map_block = (
+            "**[작가 스토리라인 사건 배분표]** (씬을 쓰기 전에 이 표부터 작성한다)\n"
+            "작가 스토리라인의 문장을 처음부터 끝까지 순서대로, 하나도 빼지 않고 한 줄씩 옮긴다.\n"
+            "각 줄에 그 사건을 둘 비트를 적는다. 씬은 이 표에서만 나온다.\n"
+            "1. (스토리라인 문장 요지) → Beat 0\n"
+            "2. (스토리라인 문장 요지) → Beat 1\n"
+            "...\n\n"
+        )
 
     return f"""아래 시즌 아크와 기획 자료를 바탕으로 **EP{ep_num}의 씬 플랜**을 작성하라.
 
@@ -3239,7 +3255,7 @@ EP1~EP8 전체에서 같은 비트 유형이 특정 비트 번호에 고정되�
 **POV 인물**: [이번 회의 주인공]
 **클리프행어 유형**: [유형 + 구체 내용]
 
-[Beat 0 — Cold Opening]
+{storyline_map_block}[Beat 0 — Cold Opening]
 S#1. INT./EXT. 장소 — 시간 | [A]/[B]/[C]/[BR]/[CUT] | 인물 | Hook
   요약 (2~3줄 — 대사 줄·지문 문단 금지)
 S#2. ...
@@ -3266,6 +3282,9 @@ S#마지막. 장소 — 시간 | [A] | 인물 | ★Punch=클리프행어
 - 기능적 조연 목록
 - 비밀 경제 현황: 터진 비밀 / 새로 생긴 비밀 / 유지 중인 비밀
 - ★ A-Story 핵심 사건 장면화 체크: 이 회 시즌 아크 A-Story의 각 사건 → 대응 S#번호 (누락 0건 확인)
+- ★ 충실도 검수: ① 사건 배분표의 각 줄 → 대응 S# (빠진 줄 0건) ② 연결 씬 번호와 사유 (다섯 개 이하)
+  ③ 인물이 아직 모르는 정보를 쓴 씬 0건 ④ 공개 순서보다 먼저 드러낸 비밀 0건
+  ⑤ 과거 장면의 기관·소속이 그 시점과 맞는가 ⑥ 횟수가 정해진 소품·대사·숫자의 사용 횟수
 
 한국어로. 설계 문서의 문장으로 간결하게 쓴다. 대본 문장으로 쓰지 않는다."""
 
