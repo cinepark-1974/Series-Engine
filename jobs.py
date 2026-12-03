@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 
-MODULE_BUILD = "v2.3.12"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
+MODULE_BUILD = "v2.3.13"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
 JOBS = {}
 
 MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
@@ -107,6 +107,8 @@ def purge_old(max_age_sec: int = 6 * 3600):
 # ★ v2.3.9 — 세션 보관. 새로 고침으로 세션이 새로 생겨도 주소의 ?sid=ID로 작업을 되찾는다.
 #   (서버 메모리에만 둔다. 앱이 재배포·재시작되면 사라지므로 JSON 백업을 대신하지는 않는다.)
 SESSIONS = {}
+# ★ v2.3.13 — 자동 연속 집필 작업 (화면과 상관없이 서버에서 회차를 이어 쓴다)
+AUTORUNS = {}
 SESSION_KEEP_SEC = 12 * 3600
 SESSION_MAX = 40
 
