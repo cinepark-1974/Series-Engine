@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.8 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.9 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -384,6 +384,18 @@
         걸린 씬이 있는 비트만 고쳐 쓴다 (걸리지 않은 씬은 그대로).
   [패치 AP] 출력 오류 — docx에서 [/INSERT]가 내용보다 먼저 찍히던 문제,
         탭으로 시작하는 대사 둘째 줄이 지문 서식으로 나가던 문제, 실제 방송사명 검출.
+
+★ v2.3.9 (2026-12-03) — v2.3.8 실측 보정 (「왕게임」 EP1 플랜 재생성)
+  [패치 AQ] 씬 플랜 머리말의 '막는 힘'이 목록으로 적히면 화면에 '(적히지 않음)'으로
+        나오던 문제. 빈칸의 후보가 다음 줄에 적히면 화면에서 빠지던 문제.
+  [패치 AR] 작가 결정을 일부만 적으면 나머지 빈칸의 '채우지 않는다' 지시가
+        빠지던 문제 — 결정과 빈칸 목록을 함께 전달한다.
+  [패치 AS] 스토리라인의 서술 순서와 사건 날짜가 다르면 날짜 순서로 배치
+        (이튿날 사건을 열흘째 뒤에 두고 자막으로 처리하던 것을 막는다).
+  [패치 AT] 세션 보관 — 생성이 끝난 뒤 화면을 새로 고쳐도 주소의 ?sid=ID로
+        작업을 되찾는다. (이전에는 생성 '진행 중'일 때만 복구되고, 끝난 뒤
+        새로 고치면 집필분이 통째로 사라졌다.) 서버 메모리 보관이라 재배포
+        때는 사라진다 — JSON 백업은 계속 필요하다.
 """
 
 import streamlit as st
@@ -392,10 +404,15 @@ import anthropic
 import io
 import re
 import json
+import uuid
 import time
 from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
+# ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
+if not hasattr(_jobs, "save_session"):
+    import importlib as _importlib_jobs
+    _jobs = _importlib_jobs.reload(_jobs)
 
 from profession_pack import build_multi_profession_block, detect_profession_category
 from period_pack import build_period_block_auto
@@ -467,7 +484,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.8"
+ENGINE_VERSION = "v2.3.9"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -1888,11 +1905,10 @@ def _gap_decision(ep) -> str:
 
 
 def _open_gaps(ep) -> list:
-    """★ v2.3.8 — 씬 플랜이 올린 빈칸 목록. 작가 결정이 적혀 있으면 빈 목록
-    (결정 내용이 사실로 전달되므로 '채우지 않는다' 지시는 뺀다)."""
+    """★ v2.3.8 — 씬 플랜이 올린 빈칸 목록."""
     plan = (st.session_state.get("episode_plans") or {}).get(ep, "")
-    gaps = parse_plan_gaps(plan)
-    return [] if _gap_decision(ep) else gaps
+    # ★ v2.3.9 — 결정을 일부만 적어도 나머지 빈칸은 계속 '채우지 않는다'로 전달한다
+    return parse_plan_gaps(plan)
 
 
 def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
@@ -2050,6 +2066,37 @@ _pending_sync = st.session_state.pop("_pending_widget_sync", None)
 if _pending_sync:
     for _wk, _wv in _pending_sync.items():
         st.session_state[_wk] = _wv
+
+
+# ★ v2.3.9 — 세션 보관: 새로 고침으로 세션이 새로 생겼으면 주소의 ?sid=ID로 작업을 되찾는다.
+#   (v2.3.2의 작업 복구는 생성이 '진행 중'일 때만 통했다. 생성이 끝난 뒤 새로 고치면
+#    세션이 통째로 비워졌다 — 「왕게임」 EP1 재집필 중 실제로 일어난 사고.)
+def _session_has_work() -> bool:
+    if st.session_state.get("season_arc") or st.session_state.get("episode_plans") or st.session_state.get("episode_beats"):
+        return True
+    return any((v or "").strip() for v in (st.session_state.get("inputs") or {}).values() if isinstance(v, str))
+
+
+_sid_param = st.query_params.get("sid")
+if _sid_param and not st.session_state.get("_sid"):
+    _kept = _jobs.load_session(_sid_param)
+    if _kept and not _session_has_work():
+        _restore_snapshot(_kept)
+        st.session_state["_sid_restored"] = True
+    if _kept:
+        st.session_state["_sid"] = _sid_param
+if _session_has_work():
+    if not st.session_state.get("_sid"):
+        st.session_state["_sid"] = uuid.uuid4().hex[:16]
+    # 매 실행의 첫머리에서 직전 실행까지의 상태를 서버에 보관한다 (모든 생성은 st.rerun으로 끝난다)
+    _jobs.save_session(st.session_state["_sid"], _snapshot_session())
+    try:
+        if st.query_params.get("sid") != st.session_state["_sid"]:
+            st.query_params["sid"] = st.session_state["_sid"]
+    except Exception:
+        pass
+if st.session_state.pop("_sid_restored", False):
+    st.toast("새로 고침 전의 작업을 되찾았습니다.")
 
 
 # ★ v2.3.2 — 진행 중이거나 끝난 생성 작업에 다시 붙는다.
@@ -5100,6 +5147,13 @@ with st.expander("⚠️ 전체 초기화", expanded=False):
                 st.session_state[k] = dict(v)
             else:
                 st.session_state[k] = v
+        # ★ v2.3.9 — 보관해 둔 세션도 지운다 (초기화 뒤 새로 고침으로 되살아나지 않게)
+        _jobs.drop_session(st.session_state.pop("_sid", ""))
+        try:
+            if "sid" in st.query_params:
+                del st.query_params["sid"]
+        except Exception:
+            pass
         st.rerun()
 
 st.markdown("---")

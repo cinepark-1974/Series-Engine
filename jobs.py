@@ -82,6 +82,34 @@ def purge_old(max_age_sec: int = 6 * 3600):
     now = time.time()
     for jid in [j for j, v in list(JOBS.items()) if now - v.get("started", now) > max_age_sec]:
         JOBS.pop(jid, None)
+    for sid in [s for s, v in list(SESSIONS.items()) if now - v.get("at", now) > SESSION_KEEP_SEC]:
+        SESSIONS.pop(sid, None)
+
+
+# ★ v2.3.9 — 세션 보관. 새로 고침으로 세션이 새로 생겨도 주소의 ?sid=ID로 작업을 되찾는다.
+#   (서버 메모리에만 둔다. 앱이 재배포·재시작되면 사라지므로 JSON 백업을 대신하지는 않는다.)
+SESSIONS = {}
+SESSION_KEEP_SEC = 12 * 3600
+SESSION_MAX = 40
+
+
+def save_session(sid: str, snapshot: dict):
+    if not sid:
+        return
+    SESSIONS[sid] = {"at": time.time(), "snapshot": snapshot}
+    if len(SESSIONS) > SESSION_MAX:
+        oldest = sorted(SESSIONS.items(), key=lambda kv: kv[1].get("at", 0))[: len(SESSIONS) - SESSION_MAX]
+        for k, _ in oldest:
+            SESSIONS.pop(k, None)
+
+
+def load_session(sid: str):
+    item = SESSIONS.get(sid) if sid else None
+    return item.get("snapshot") if item else None
+
+
+def drop_session(sid: str):
+    SESSIONS.pop(sid, None)
 
 
 def _continuation_messages(prompt: str, full: str) -> list:
