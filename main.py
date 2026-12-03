@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.9 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.10 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -396,6 +396,20 @@
         작업을 되찾는다. (이전에는 생성 '진행 중'일 때만 복구되고, 끝난 뒤
         새로 고치면 집필분이 통째로 사라졌다.) 서버 메모리 보관이라 재배포
         때는 사라진다 — JSON 백업은 계속 필요하다.
+
+★ v2.3.10 (2026-12-03) — v2.3.8/9로 다시 쓴 「왕게임」 EP1 실측 보정
+  실측: 주인공 대사 20 → 59마디, 기획안에 없는 총격·감시자 0건. 그러나 본문은
+        약 2만 자로 그대로였다. 추구 씬이 500~1,200자에 그쳤다.
+  [패치 AU] 분량 — 집필 프롬프트에 씬별 분량을 한 줄씩 지정. 얇은 추구·적대 씬을
+        코드가 재서 '고쳐 쓰기' 대상으로 올린다 (통독 점검 없이도).
+  [패치 AV] 메모 분리 — 내부 메모가 머리말 없이 시작하면 메모를 본문으로 세던 문제.
+        메모는 '**내부 메모**' 줄로 시작하도록 고정.
+  [패치 AW] 확정 사실 표를 '이전 비트 그대로'로 줄여 쓰지 못하게 한다 (값이 사라졌다).
+        인물이 관객만 아는 것을 말하지 못하게 한다 (통독 점검 항목 '정보 소유', '오타' 추가).
+  [패치 AX] docx — 교차 편집으로 같은 씬 번호가 여러 번 나오면 번호를 새로 매기지 않는다.
+        대사가 들어 있는 플래시 인서트의 [/INSERT] 위치.
+  [패치 AY] Opus 5 계열 설계 호출의 출력 한도를 처음부터 넉넉히 준다
+        (추론만 하고 본문 없이 끝나 두 번 다시 호출하던 낭비 제거).
 """
 
 import streamlit as st
@@ -441,6 +455,7 @@ from prompt import (
     latest_fact_ledger,
     assemble_episode_script,
     review_findings_for_beat,
+    length_findings,
     build_episode_review_prompt,
     build_fix_beat_prompt,
     select_character_blocks,
@@ -484,7 +499,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.9"
+ENGINE_VERSION = "v2.3.10"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2872,6 +2887,8 @@ def make_series_docx_bytes(
     # 최종 문서에서는 엔진이 에피소드 단위로 다시 센다.
     # EPISODE N 마커를 만나면 1로 리셋된다.
     _scene_counter = [0]
+    _scene_seen = {}      # ★ v2.3.10 — {원래 번호: 새 번호} (회가 바뀌면 비운다)
+    _open_flash = [False]  # ★ v2.3.10 — 대사가 든 플래시 인서트가 열려 있는가
 
     def _renumber_heading(line: str) -> str:
         """헤딩에서 기존 S#번호를 떼고 엔진 채번으로 갈아끼운다."""
@@ -2881,7 +2898,14 @@ def make_series_docx_bytes(
         if not re.match(r'^(INT\.|EXT\.|INT\./EXT\.)', core, re.IGNORECASE):
             # 예상 밖 형태면 원본 유지 (안전)
             return line
+        # ★ v2.3.10 — 교차 편집으로 같은 씬 번호의 헤딩이 여러 번 나오면 처음 매긴 번호를 그대로 쓴다
+        _orig = re.match(r'^\s*S?#?\s*(\d+)', line)
+        _orig_no = _orig.group(1) if _orig else None
+        if _orig_no and _orig_no in _scene_seen:
+            return f"S#{_scene_seen[_orig_no]}. {core.strip()}"
         _scene_counter[0] += 1
+        if _orig_no:
+            _scene_seen[_orig_no] = _scene_counter[0]
         return f"S#{_scene_counter[0]}. {core.strip()}"
 
     # 정규식 패턴
@@ -3103,6 +3127,7 @@ def make_series_docx_bytes(
             ep_match = ep_marker_re.match(stripped)
             ep_num = ep_match.group(1)
             _scene_counter[0] = 0   # ★ v2.2.1 — 회별 S#1 리셋
+            _scene_seen.clear()
             add_episode_heading(ep_num)
             prev_block_type = "ep"
             i += 1
@@ -3351,6 +3376,27 @@ def make_series_docx_bytes(
                 prev_block_type = "insert"
                 i = _j
                 continue
+            # ★ v2.3.10 — 안에 대사나 씬이 든 인서트(플래시 인서트): 머리말만 찍고 안쪽은 평소대로 처리한다
+            if prev_block_type == "dialogue":
+                add_blank_line()
+            _hp = doc.add_paragraph(style='인서트헤더')
+            _hr = _hp.add_run(stripped)
+            _hr.font.name = "함초롬바탕"
+            _set_eastasia_font(_hr._element.get_or_add_rPr())
+            _open_flash[0] = True
+            prev_block_type = "insert"
+            i += 1
+            continue
+
+        if _open_flash[0] and re.match(r'^\[/INSERT\]?$', stripped, re.IGNORECASE):
+            _cp = doc.add_paragraph(style='인서트헤더')
+            _cr = _cp.add_run('[/INSERT]')
+            _cr.font.name = "함초롬바탕"
+            _set_eastasia_font(_cr._element.get_or_add_rPr())
+            _open_flash[0] = False
+            prev_block_type = "insert"
+            i += 1
+            continue
 
         # ── 일반 지문 ──
         if prev_block_type == "dialogue":
@@ -4774,16 +4820,26 @@ if st.session_state["episode_plans"]:
                 with st.expander(f"📖 EP{selected_ep} 통독 점검 결과", expanded=True):
                     st.text(_review_now)
                     build_txt_download(_review_now, f"EP{selected_ep}_review.txt")
+            if True:
                 _beat_scene_map = {
                     _b: [x["num"] for x in measure_scenes(_ep_beats_all[bk(selected_ep, _b)])]
                     for _b in _written
                 }
+                # ★ v2.3.10 — 통독 점검에서 걸린 문장 + 코드가 잰 얇은 추구·적대 씬
                 _fix_targets = [
-                    (_b, review_findings_for_beat(_review_now, _beat_scene_map[_b])) for _b in _written
+                    (
+                        _b,
+                        (review_findings_for_beat(_review_now, _beat_scene_map[_b]) if _review_now else [])
+                        + length_findings(_ep_beats_all[bk(selected_ep, _b)], _types_now),
+                    )
+                    for _b in _written
                 ]
                 _fix_targets = [(b, f) for b, f in _fix_targets if f]
                 if _fix_targets:
-                    st.caption("걸린 씬이 있는 비트만 고쳐 씁니다. 걸리지 않은 씬은 그대로 둡니다.")
+                    st.caption(
+                        "걸린 씬이 있는 비트만 고쳐 씁니다. 걸리지 않은 씬은 그대로 둡니다. "
+                        "(통독 점검에서 걸린 문장 + 기준보다 얇은 추구·적대 씬)"
+                    )
                     _fix_extra = st.text_area(
                         "고쳐 쓸 때 덧붙일 지시 (선택)",
                         height=68,
@@ -4822,7 +4878,7 @@ if st.session_state["episode_plans"]:
                                 seed_names=_seed_names,
                             )
                             st.rerun()
-                else:
+                elif _review_now:
                     st.caption("통독 점검에서 걸린 씬이 없습니다.")
 
 

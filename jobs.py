@@ -36,8 +36,25 @@ def always_thinks(model: str) -> bool:
     return len(parts) >= 3 and parts[0] == "claude" and parts[2].isdigit() and int(parts[2]) >= 5
 
 
+# ★ v2.3.10 — Opus 5 계열은 최대 출력이 128K다. 설계 호출에서 추론만으로 48K·64K를
+#   다 쓰고 본문 없이 끝나 두 번 다시 호출한 일이 있었다 (EP1 씬 플랜 한 번에 입력 29만·출력 20만 토큰).
+#   처음부터 넉넉히 주어 헛도는 호출을 없앤다. 다른 5.x 모델은 기존 한도를 유지한다.
+OPUS5_HEADROOM = 80000
+OPUS5_CEILING = 120000
+
+
+def _is_opus5(model: str) -> bool:
+    return (model or "").startswith("claude-opus-5")
+
+
+def ceiling_for(model: str) -> int:
+    return OPUS5_CEILING if _is_opus5(model) else MAX_TOKENS_CEILING
+
+
 def effective_max_tokens(model: str, max_tokens: int) -> int:
     if always_thinks(model):
+        if _is_opus5(model):
+            return min(max_tokens + OPUS5_HEADROOM, OPUS5_CEILING)
         return min(max_tokens + THINKING_HEADROOM, MAX_TOKENS_CEILING)
     return max_tokens
 
@@ -168,7 +185,7 @@ def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: st
             if stop_reason == "max_tokens" and not full.strip() and empty_retries < MAX_EMPTY_RETRIES:
                 # 본문 없이 한도에 걸렸다 = 추론이 한도를 다 썼다. 한도를 올려 다시 한다.
                 empty_retries += 1
-                max_tokens = min(max_tokens * 2, MAX_TOKENS_CEILING)
+                max_tokens = min(max_tokens * 2, ceiling_for(model))
                 continue
             if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS and full:
                 continuations += 1
