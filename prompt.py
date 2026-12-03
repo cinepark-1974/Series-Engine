@@ -2618,8 +2618,19 @@ def check_protagonist_line(episode_plan: str) -> dict:
 def split_beat_text(beat_text: str) -> tuple:
     """비트 원고를 (본문, 내부 메모)로 나눈다."""
     beat_text = beat_text or ""
-    m = _re_v23.search(r"\n-{3,}[ \t]*\n(?=[\s\*#]*내부 메모)", beat_text)
+    # ★ v2.3.10 — 메모가 '내부 메모' 머리말 없이 '- 비트 요약'으로 바로 시작하는 경우도 자른다.
+    #   (v2.3.8은 '내부 메모' 글자만 찾아서, 머리말이 없으면 메모를 본문으로 셌다.)
+    m = _re_v23.search(
+        r"\n-{3,}[ \t]*\n(?=\s*(?:[\*#\s]*내부 메모|[-•·]\s*\**\s*비트 요약|[-•·]\s*\**\s*★?\s*주인공 행동))",
+        beat_text)
     if not m:
+        # 구분선 뒤에 메모 표지가 한참 뒤에 나오는 경우: 마지막 씬 헤딩 뒤의 첫 구분선
+        heads = list(_re_v23.finditer(r"(?m)^[#\*\s]*S#\s*\d+\.", beat_text))
+        if heads:
+            m2 = _re_v23.search(r"\n-{3,}[ \t]*\n", beat_text[heads[-1].end():])
+            if m2 and _re_v23.search(r"비트 요약|내부 메모|SCOPE", beat_text[heads[-1].end() + m2.end():][:600]):
+                cut = heads[-1].end() + m2.start()
+                return beat_text[:cut], beat_text[cut:]
         i = beat_text.find("내부 메모")
         if i < 0:
             return beat_text, ""
@@ -2640,12 +2651,35 @@ def measure_scenes(beat_text: str) -> list:
         text = p.strip()
         dlg = len(_re_v23.findall(r"(?m)^[^\n\t]{1,15}\t+\S", text))
         dlg += len(_re_v23.findall(r"(?m)^\t{2,}[^\t\n(][^\n]*$", text))
+        num = int(m.group(1))
+        prev = next((x for x in out if x["num"] == num), None)
+        if prev:   # ★ v2.3.10 — 교차 편집으로 같은 씬이 여러 조각으로 나온 경우 합친다
+            prev["chars"] += len(text)
+            prev["dialogue"] += dlg
+            prev["pieces"] = prev.get("pieces", 1) + 1
+            continue
         out.append({
-            "num": int(m.group(1)),
+            "num": num,
             "heading": m.group(2).strip(),
             "chars": len(text),
             "dialogue": dlg,
         })
+    return out
+
+
+def length_findings(beat_text: str, scene_types: dict) -> list:
+    """★ v2.3.10 — 추구·적대 씬이 기준보다 얇으면 고쳐 쓰기 대상으로 올린다 (코드가 잰다)."""
+    out = []
+    for sc in measure_scenes(beat_text):
+        t = (scene_types or {}).get(sc["num"], "")
+        if t not in ("추구", "적대") or sc.get("pieces"):
+            continue
+        lo = SCENE_LENGTH_BY_TYPE[t][0]
+        if sc["chars"] < lo * 0.8:
+            out.append(
+                f"S#{sc['num']} | 분량 | {t} 씬인데 {sc['chars']:,}자다 (기준 {lo:,}자 이상) | "
+                f"씬 설계 카드의 '수'를 끝까지 펼친다. 시도와 막힘을 한 번 더 넣는다"
+            )
     return out
 
 
@@ -2784,6 +2818,8 @@ def build_episode_review_prompt(
 [신규] 작가 스토리라인과 고정 항목에 없는 사건·인물·원인. 그 가운데 인과를 바꾸는 것(총격, 새 범인, 새 감시자, 회수 없는 떡밥).
 [인물 말투] 말투 규칙을 어기는 대사. 서로 다른 인물이 같은 말투로 말하는 곳.
 [실명] 실제 방송사·신문사·기관장의 이름.
+[정보 소유] 인물이 그 시점에 알 수 없는 것을 대사로 말하는 곳 (관객만 아는 것, 뒤에 밝혀질 정체, 다른 인물만 아는 것).
+[오타] 맞춤법이 틀렸거나 없는 글자 (예: '쐌습니다').
 [교차 편집] 교차 편집으로 지시된 장면을 한 장소씩 차례로 쓴 곳.
 [서식] INSERT가 [/INSERT]로 닫히지 않은 곳, 인물명과 대사의 서식이 다른 씬과 다른 곳.
 [주인공 행동] 비트마다 주인공이 얻으려 한 것 / 막은 것 / 결과를 한 줄씩. 셋 중 하나라도 적을 수 없으면 '행동 없음'.
@@ -2847,6 +2883,8 @@ def build_fix_beat_prompt(
 5. 씬 번호, 씬 순서, 씬 헤딩은 유지한다. 새 씬을 만들지 않는다. 새 사건·새 인물을 넣지 않는다.
 6. 기획안에 없는 사건(총격, 감시자 등)으로 걸린 곳은 그 사건을 지우고, 씬 플랜에 적힌 대로만 쓴다.
 7. 서식은 한국 표준 시나리오 서식. '인물명[탭][탭]대사'. INSERT는 'INSERT — 제목' / 내용 / '[/INSERT]' 순서.
+8. [분량]으로 걸린 씬은 씬 설계 카드의 '수'를 끝까지 펼쳐 늘린다. 첫 시도가 막힌 뒤 인물이 다른 수를 쓰고, 막는 쪽도 한 번 더 막는다.
+   설명 대사, 속마음 지문, 새 사건, 새 인물로 늘리지 않는다. 그 씬의 '끝에 바뀌는 것'은 바꾸지 않는다.
 
 [OUTPUT]
 원래의 비트 헤더부터 비트 본문 전문을 출력한다 (고친 씬 + 그대로 둔 씬 모두).
@@ -3840,6 +3878,21 @@ def build_write_episode_beat_prompt(
     )
     if _type_lines:
         final_rules_block += "- 이번 비트의 씬 유형: " + ", ".join(_type_lines) + "\n"
+        # ★ v2.3.10 — 씬별 분량을 한 줄씩 지정한다 (v2.3.8 실측: 유형별 기준만 주면 추구 씬이 500~900자에 그쳤다)
+        _len_lines = []
+        for _n in _beat_nums:
+            _t = _types.get(_n)
+            if _t in ("추구", "적대"):
+                _len_lines.append(f"  · S#{_n} ({_t}): 1,200자 이상. 대사가 열 번 넘게 오간다. 첫 시도가 막힌 뒤의 다른 수까지 쓴다.")
+            elif _t == "통보":
+                _len_lines.append(f"  · S#{_n} (통보): 600자 안팎.")
+            elif _t:
+                _len_lines.append(f"  · S#{_n} ({_t}): 200~500자.")
+        if _len_lines:
+            final_rules_block += (
+                "- 씬별 분량 (교차 편집 묶음의 조각은 예외):\n" + "\n".join(_len_lines) + "\n"
+                "  추구·적대 씬을 카드의 '수' 한 줄씩만 옮겨 적고 끝내지 않는다. 한 수마다 대사가 두세 번 오간다.\n"
+            )
     if _plan_head.get("goal"):
         final_rules_block += (
             f"- 에피소드 목표: {_plan_head['goal']}\n"
@@ -3884,6 +3937,7 @@ def build_write_episode_beat_prompt(
         final_rules_block += (
             f"{_ledger}\n"
             "- 위 표의 주소, 날짜와 시각, 부상 부위, 차량, 숫자, 누가 무엇을 아는지를 그대로 쓴다.\n"
+            "- 인물은 표의 '누가 무엇을 아는가'에서 자기가 아는 것만 말한다. 관객만 아는 것을 인물이 대사로 말하지 않는다.\n"
             "- 값이 바뀌어야 하면 바뀌는 이유가 화면에 나와야 한다.\n"
         )
     else:
@@ -4405,7 +4459,9 @@ EP{ep_num} — Beat {beat_num}. {beat_info['name']}
 - ⭐ 장르 드리프트 체크: EP1의 톤과 이 비트의 톤이 같은 세계인가? (YES/NO + 1줄)
 - ⭐ fun_engine 작동: [{genre}]의 [fun_engine]이 이 비트에서 살아있는가? (YES/NO + 1줄)
 
-내부 메모의 맨 끝에 아래 표를 반드시 붙인다. 앞 비트에서 받은 표가 있으면 그 값을 모두 유지하고, 이 비트에서 새로 정해진 값을 더한다.
+내부 메모는 반드시 '**내부 메모**' 한 줄로 시작한다 (구분선 '---' 바로 다음 줄).
+내부 메모의 맨 끝에 아래 표를 반드시 붙인다. 앞 비트에서 받은 표가 있으면 그 값을 모두 다시 적고, 이 비트에서 새로 정해진 값을 더한다.
+'이전 비트 그대로', '모두 유지'처럼 줄여 쓰지 않는다 — 다음 비트는 이 표만 받는다. 줄여 쓰면 값이 사라진다.
 {FACT_LEDGER_FORMAT.format(ep=ep_num, beat=beat_num)}
 """.strip()
 
