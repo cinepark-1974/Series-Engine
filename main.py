@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.4 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.5 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -339,6 +339,13 @@
   [패치 AG] 씬을 쓰기 전에 [작가 스토리라인 사건 배분표]를 먼저 쓰게 한다.
         마지막 점검에 충실도 검수 6항목 추가. 구조 모델 기본값을
         claude-opus-5-5로 변경 (사이드바에서 선택 가능).
+
+★ v2.3.5 (2026-12-03) — 5.x 모델의 추론 토큰 몫
+  실측: 구조 모델을 opus-5-5로 올린 첫 호출에서 출력 16,000토큰을 쓰고 본문 0자.
+        5.x 계열은 추론이 항상 켜져 있고 추론 토큰이 max_tokens에 포함된다.
+  [패치 AH] jobs.py — 5.x 모델은 본문 한도 위에 추론 몫(32,000)을 얹는다.
+        본문 없이 한도에 걸리면 한도를 올려 재시도한다 (최대 2회).
+        Beat 7 구간 추출에 마지막 점검 목록이 딸려 들어가던 문제도 수정.
 """
 
 import streamlit as st
@@ -400,7 +407,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.4"
+ENGINE_VERSION = "v2.3.5"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 

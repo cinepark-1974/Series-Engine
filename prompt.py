@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# BLUE JEANS SERIES ENGINE v2.3.4
+# BLUE JEANS SERIES ENGINE v2.3.5
 # prompt.py — Full Version (Creator Engine v1.9 + Writer Engine v2.2 동기화)
 # © 2026 BLUE JEANS PICTURES
 #
@@ -2474,9 +2474,14 @@ def extract_beat_plan_section(episode_plan: str, beat_num: int) -> str:
     ends = [pos for pos, n in heads if pos > start and n != beat_num]
     end = min(ends) if ends else len(episode_plan)
     section = episode_plan[start:end]
-    # ★ v2.3.4 — 마지막 점검 목록이 Beat 7 구간에 딸려 들어가지 않게 자른다
-    m_end = _re_v23.search(r"\n-{3,}[ \t]*\n+(?:[#\*\s]*)마지막", section)
-    return (section[:m_end.start()] if m_end else section).strip()
+    # ★ v2.3.5 — 마지막 점검 목록이 Beat 7 구간에 딸려 들어가지 않게 자른다.
+    #   점검 목록의 머리말 표기가 매번 달라서, '구간의 마지막 씬 헤딩 뒤에 처음 나오는 구분선'에서 자른다.
+    scene_heads = [m for m in _re_v23.finditer(r"(?m)^[#\*\s]*S#\s*\d+\.?\s*\**\s*(?:INT|EXT)", section)]
+    if scene_heads:
+        m_end = _re_v23.search(r"\n-{3,}[ \t]*(?:\n|$)", section[scene_heads[-1].end():])
+        if m_end:
+            section = section[:scene_heads[-1].end() + m_end.start()]
+    return section.strip()
 
 
 _PLAN_DIALOGUE_RE = _re_v23.compile(r"(?m)^[^\n:|#\[\-\*]{1,12}[ \t]:[ \t]\S")
