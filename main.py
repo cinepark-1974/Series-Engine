@@ -400,6 +400,13 @@ import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 from profession_pack import build_multi_profession_block, detect_profession_category
 from period_pack import build_period_block_auto
 
+# ★ v2.3.8 핫픽스 — 배포 직후 서버에 남아 있던 이전 prompt 모듈 때문에 새 이름을 못 찾는
+#   ImportError가 났다. 새 이름이 없으면 모듈을 다시 읽는다.
+import importlib as _importlib
+import prompt as _prompt_mod
+if not hasattr(_prompt_mod, "build_fix_beat_prompt"):
+    _prompt_mod = _importlib.reload(_prompt_mod)
+
 from prompt import (
     SYSTEM_PROMPT,
     # ★ v2.3.0 — 설계 단계 전용 시스템 프롬프트 + 완결성 검사
