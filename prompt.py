@@ -2529,6 +2529,14 @@ def extract_plan_head(episode_plan: str) -> dict:
         m = _re_v23.search(r"(?m)^[\s>\-\*]*\**\s*" + _re_v23.escape(label) + r"\s*\**\s*[:：]\s*\**\s*(.+)$",
                            episode_plan or "")
         out[key] = m.group(1).strip().strip("*").strip() if m else ""
+        if not out[key]:
+            # ★ v2.3.9 — '**막는 힘**' 아래에 목록으로 적힌 경우
+            m2 = _re_v23.search(
+                r"(?m)^[\s>\-\*]*\**\s*" + _re_v23.escape(label) + r"\s*\**\s*[:：]?\s*\**\s*\n((?:[ \t]*[-•·][^\n]*\n?)+)",
+                episode_plan or "")
+            if m2:
+                items = [ln.strip().lstrip("-•· ").strip() for ln in m2.group(1).split("\n") if ln.strip()]
+                out[key] = " / ".join(items)
     return out
 
 
@@ -2564,9 +2572,17 @@ def plan_beat_scene_numbers(episode_plan: str) -> dict:
 def parse_plan_gaps(episode_plan: str) -> list:
     """씬 플랜의 [빈칸] 줄을 뽑는다."""
     gaps = []
-    for m in _re_v23.finditer(r"(?m)^[\s>\-\*\d\.]*\[빈칸\]\s*(.+)$", episode_plan or ""):
+    text = episode_plan or ""
+    for m in _re_v23.finditer(r"(?m)^[\s>\-\*\d\.]*\[빈칸\]\s*(.+)$", text):
         g = m.group(1).strip()
-        if g and "종류 /" not in g[:8] and g not in gaps:
+        if not g or "종류 /" in g[:8] or g.startswith("목록"):
+            continue
+        # ★ v2.3.9 — 후보가 다음 줄에 들여 써진 경우 이어 붙인다
+        tail = text[m.end():m.end() + 600]
+        m2 = _re_v23.match(r"\n[ \t]*[-•·]?\s*(후보[^\n]*)", tail)
+        if m2 and "후보" not in g:
+            g = g + " / " + m2.group(1).strip()
+        if g not in gaps:
             gaps.append(g)
     return gaps
 
@@ -3552,6 +3568,9 @@ def build_episode_plan_prompt(
         f"- '마지막 씬 전에는 말하지 않는 정보'를 머리말에 적는다. 클리프행어가 드러내는 정보다. 어느 씬의 카드에도 미리 적지 않는다.\n"
         f"- 교차 편집으로 지시된 장면은 한 묶음으로 지정한다: '교차 편집 묶음: S#a~S#b — 오가는 횟수 / 마지막에 맞물리는 동작 셋'.\n"
         f"- 여러 날에 걸친 회는 씬 헤딩 괄호에 날짜를 적는다 (기준 사건 이튿날, 사흘째 등). 한 비트 안에서 날짜가 거꾸로 가지 않는다.\n"
+        f"- 스토리라인이 사건을 적은 순서와 그 사건이 일어난 날짜가 다르면, 날짜 순서로 배치한다\n"
+        f"  (기획 자료에 '이튿날'로 정해진 사건을 열흘째 사건 뒤에 두고 자막으로 처리하지 않는다. 그 날짜의 비트로 옮긴다).\n"
+        f"- 머리말의 에피소드 목표, 막는 힘, 말하지 않는 정보는 각각 한 줄로 쓴다 (목록으로 나누지 않는다).\n"
         f"- 소품 규약은 '늘 지니는 것'과 '사건이 되는 장면'을 구분해 읽는다. 사건이 되는 장면이 뒤 회차라고 해서\n"
         f"  인물이 늘 지니는 것까지 화면에서 지우지 않는다.\n"
         f"- 실제 방송사·신문사·기관장의 이름을 쓰지 않는다.\n"
@@ -3849,7 +3868,8 @@ def build_write_episode_beat_prompt(
             )
         if _gap_lines:
             final_rules_block += (
-                "- 아래는 작가가 아직 정하지 않은 빈칸이다. 원인·방법·범인을 지어내지 않는다.\n"
+                "- 아래는 씬 플랜이 올린 빈칸이다. 위 작가 결정에 답이 있는 것은 그 결정을 따른다.\n"
+                "  답이 없는 것은 아직 정하지 않은 빈칸이다. 원인·방법·범인을 지어내지 않는다.\n"
                 "  그 대목은 화면에 보이는 결과까지만 쓴다 (쓰러진다, 지나간다, 사라져 있다). 후보 가운데 하나를 골라 쓰지도 않는다.\n"
                 + "".join(f"  · {g.strip()[:300]}\n" for g in _gap_lines[:12])
             )

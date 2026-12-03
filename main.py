@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.8 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.9 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -384,6 +384,14 @@
         걸린 씬이 있는 비트만 고쳐 쓴다 (걸리지 않은 씬은 그대로).
   [패치 AP] 출력 오류 — docx에서 [/INSERT]가 내용보다 먼저 찍히던 문제,
         탭으로 시작하는 대사 둘째 줄이 지문 서식으로 나가던 문제, 실제 방송사명 검출.
+
+★ v2.3.9 (2026-12-03) — v2.3.8 실측 보정 (「왕게임」 EP1 플랜 재생성)
+  [패치 AQ] 씬 플랜 머리말의 '막는 힘'이 목록으로 적히면 화면에 '(적히지 않음)'으로
+        나오던 문제. 빈칸의 후보가 다음 줄에 적히면 화면에서 빠지던 문제.
+  [패치 AR] 작가 결정을 일부만 적으면 나머지 빈칸의 '채우지 않는다' 지시가
+        빠지던 문제 — 결정과 빈칸 목록을 함께 전달한다.
+  [패치 AS] 스토리라인의 서술 순서와 사건 날짜가 다르면 날짜 순서로 배치
+        (이튿날 사건을 열흘째 뒤에 두고 자막으로 처리하던 것을 막는다).
 """
 
 import streamlit as st
@@ -467,7 +475,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.8"
+ENGINE_VERSION = "v2.3.9"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -1888,11 +1896,10 @@ def _gap_decision(ep) -> str:
 
 
 def _open_gaps(ep) -> list:
-    """★ v2.3.8 — 씬 플랜이 올린 빈칸 목록. 작가 결정이 적혀 있으면 빈 목록
-    (결정 내용이 사실로 전달되므로 '채우지 않는다' 지시는 뺀다)."""
+    """★ v2.3.8 — 씬 플랜이 올린 빈칸 목록."""
     plan = (st.session_state.get("episode_plans") or {}).get(ep, "")
-    gaps = parse_plan_gaps(plan)
-    return [] if _gap_decision(ep) else gaps
+    # ★ v2.3.9 — 결정을 일부만 적어도 나머지 빈칸은 계속 '채우지 않는다'로 전달한다
+    return parse_plan_gaps(plan)
 
 
 def _log_usage(label: str, model: str, in_tok: int, out_tok: int, continuations: int, stop_reason: str):
