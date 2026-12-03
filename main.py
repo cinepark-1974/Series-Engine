@@ -392,6 +392,10 @@
         빠지던 문제 — 결정과 빈칸 목록을 함께 전달한다.
   [패치 AS] 스토리라인의 서술 순서와 사건 날짜가 다르면 날짜 순서로 배치
         (이튿날 사건을 열흘째 뒤에 두고 자막으로 처리하던 것을 막는다).
+  [패치 AT] 세션 보관 — 생성이 끝난 뒤 화면을 새로 고쳐도 주소의 ?sid=ID로
+        작업을 되찾는다. (이전에는 생성 '진행 중'일 때만 복구되고, 끝난 뒤
+        새로 고치면 집필분이 통째로 사라졌다.) 서버 메모리 보관이라 재배포
+        때는 사라진다 — JSON 백업은 계속 필요하다.
 """
 
 import streamlit as st
@@ -400,10 +404,15 @@ import anthropic
 import io
 import re
 import json
+import uuid
 import time
 from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
+# ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
+if not hasattr(_jobs, "save_session"):
+    import importlib as _importlib_jobs
+    _jobs = _importlib_jobs.reload(_jobs)
 
 from profession_pack import build_multi_profession_block, detect_profession_category
 from period_pack import build_period_block_auto
@@ -2057,6 +2066,37 @@ _pending_sync = st.session_state.pop("_pending_widget_sync", None)
 if _pending_sync:
     for _wk, _wv in _pending_sync.items():
         st.session_state[_wk] = _wv
+
+
+# ★ v2.3.9 — 세션 보관: 새로 고침으로 세션이 새로 생겼으면 주소의 ?sid=ID로 작업을 되찾는다.
+#   (v2.3.2의 작업 복구는 생성이 '진행 중'일 때만 통했다. 생성이 끝난 뒤 새로 고치면
+#    세션이 통째로 비워졌다 — 「왕게임」 EP1 재집필 중 실제로 일어난 사고.)
+def _session_has_work() -> bool:
+    if st.session_state.get("season_arc") or st.session_state.get("episode_plans") or st.session_state.get("episode_beats"):
+        return True
+    return any((v or "").strip() for v in (st.session_state.get("inputs") or {}).values() if isinstance(v, str))
+
+
+_sid_param = st.query_params.get("sid")
+if _sid_param and not st.session_state.get("_sid"):
+    _kept = _jobs.load_session(_sid_param)
+    if _kept and not _session_has_work():
+        _restore_snapshot(_kept)
+        st.session_state["_sid_restored"] = True
+    if _kept:
+        st.session_state["_sid"] = _sid_param
+if _session_has_work():
+    if not st.session_state.get("_sid"):
+        st.session_state["_sid"] = uuid.uuid4().hex[:16]
+    # 매 실행의 첫머리에서 직전 실행까지의 상태를 서버에 보관한다 (모든 생성은 st.rerun으로 끝난다)
+    _jobs.save_session(st.session_state["_sid"], _snapshot_session())
+    try:
+        if st.query_params.get("sid") != st.session_state["_sid"]:
+            st.query_params["sid"] = st.session_state["_sid"]
+    except Exception:
+        pass
+if st.session_state.pop("_sid_restored", False):
+    st.toast("새로 고침 전의 작업을 되찾았습니다.")
 
 
 # ★ v2.3.2 — 진행 중이거나 끝난 생성 작업에 다시 붙는다.
@@ -5107,6 +5147,13 @@ with st.expander("⚠️ 전체 초기화", expanded=False):
                 st.session_state[k] = dict(v)
             else:
                 st.session_state[k] = v
+        # ★ v2.3.9 — 보관해 둔 세션도 지운다 (초기화 뒤 새로 고침으로 되살아나지 않게)
+        _jobs.drop_session(st.session_state.pop("_sid", ""))
+        try:
+            if "sid" in st.query_params:
+                del st.query_params["sid"]
+        except Exception:
+            pass
         st.rerun()
 
 st.markdown("---")
