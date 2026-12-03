@@ -424,9 +424,14 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if not hasattr(_jobs, "save_session"):
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.10":
     import importlib as _importlib_jobs
+    # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
+    _kept_jobs = getattr(_jobs, "JOBS", {})
+    _kept_sessions = getattr(_jobs, "SESSIONS", {})
     _jobs = _importlib_jobs.reload(_jobs)
+    _jobs.JOBS.update(_kept_jobs)
+    _jobs.SESSIONS.update(_kept_sessions)
 
 from profession_pack import build_multi_profession_block, detect_profession_category
 from period_pack import build_period_block_auto
@@ -435,7 +440,10 @@ from period_pack import build_period_block_auto
 #   ImportError가 났다. 새 이름이 없으면 모듈을 다시 읽는다.
 import importlib as _importlib
 import prompt as _prompt_mod
-if not hasattr(_prompt_mod, "build_fix_beat_prompt"):
+# ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
+#   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
+_EXPECTED_BUILD = "v2.3.10"
+if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
 from prompt import (
