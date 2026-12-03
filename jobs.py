@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 
-MODULE_BUILD = "v2.3.13"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
+MODULE_BUILD = "v2.3.14"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
 JOBS = {}
 
 MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
