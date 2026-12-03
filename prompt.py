@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# BLUE JEANS SERIES ENGINE v2.3.6
+# BLUE JEANS SERIES ENGINE v2.3.7
 # prompt.py — Full Version (Creator Engine v1.9 + Writer Engine v2.2 동기화)
 # © 2026 BLUE JEANS PICTURES
 #
@@ -3346,6 +3346,18 @@ def build_write_episode_beat_prompt(
             "- 다음 비트의 첫 씬은 아래와 같다. 여기서 일어날 일을 이번 비트에서 미리 쓰지 않는다.\n"
             f"  [다음 비트 첫 씬 — 쓰지 않는다]\n  {_next_first_scene}\n"
         )
+    # ★ v2.3.7 — 이 회의 뒤 비트에 배치된 대사는 그 씬의 것이다 (당겨 쓰지 않는다)
+    _later_lines = []
+    for _b in range(beat_num + 1, 8):
+        _sec = extract_beat_plan_section(episode_plan, _b)
+        for _q in _re_v23.findall(r'["“]([^"”\n]{4,60})["”]', _sec):
+            if _q not in _later_lines:
+                _later_lines.append(_q)
+    if _later_lines:
+        final_rules_block += (
+            "- 아래 대사는 이 회의 뒤 비트에 배치되어 있다. 이번 비트에서 쓰지 않는다 (전화·혼잣말·화면 문구로도 쓰지 않는다).\n"
+            + "".join(f'  · "{_q}"\n' for _q in _later_lines[:20])
+        )
     final_rules_block += (
         "\n(2) 지문에는 카메라에 찍히는 것만 쓴다.\n"
         "- 인물의 과거, 지난 기간, 행동의 이유, 규칙이나 감정의 작용, 사건의 의미를 지문으로 설명하지 않는다.\n"
@@ -3354,6 +3366,8 @@ def build_write_episode_beat_prompt(
         "- 그 정보가 꼭 필요하면 찍히는 것으로 바꾼다 (문자 목록의 날짜, 송금 내역 화면, 열람 이력의 날짜, 인물의 행동).\n"
         "  바꿀 수 없으면 쓰지 않는다. 관객이 나중에 알아도 되는 정보는 지금 설명하지 않는다.\n"
         "- 한 대화 안에서 같은 인물의 지시가 서로 어긋나지 않게 쓴다.\n"
+        "- 서술자의 짐작이나 예고를 쓰지 않는다 ('스무 살이 넘었을까.', '한지석이 먹을 것이다.').\n"
+        "- 씬 플랜에 없는 감시자, 미행, 수상한 불빛 같은 새 떡밥을 만들지 않는다.\n"
     )
 
     # ★ v2.3.0 — 캐릭터 바이블: 글자 수로 자르지 않는다.
