@@ -2295,7 +2295,7 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 import re as _re_v23
 
 # ★ 배포 직후 서버에 이전 모듈이 남아 있는지 main.py가 이 값으로 확인한다. 버전을 올릴 때 함께 올린다.
-MODULE_BUILD = "v2.3.10"
+MODULE_BUILD = "v2.3.11"
 
 # 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
 CTX_LIMITS = {
@@ -3785,6 +3785,82 @@ S#마지막. 장소 — 시간 | [A] | 인물 | 유형: 추구 | ★Punch=클리
 # 3. 비트별 집필
 # ═══════════════════════════════════════════════════════════
 
+# ★ v2.3.11 — 프롬프트 캐시
+# 비트 집필 프롬프트는 9만 자 안팎인데, 그 앞쪽 절반(장르·로그라인·시즌 아크·작가 스토리라인·
+# 씬 플랜 전체)은 같은 회의 비트 여덟 개에서 똑같다. 이 부분을 앞으로 모으고 경계 표시를 넣으면
+# jobs.py가 그 앞을 캐시로 보낸다 (두 번째 비트부터 그 부분은 입력 단가의 10%).
+CACHE_BREAK = "<<<CACHE_BREAK>>>"
+
+# ★ v2.3.11 — 장면 예시. 「왕게임」 EP1을 사람이 고쳐 쓴 원고(2026-12-03)에서 가져왔다.
+#   규칙 문장만으로는 추구 씬이 '한 번 묻고 물러나는' 모양에 그쳤다. 모양을 직접 보여 준다.
+PURSUIT_SCENE_EXAMPLE = """S#19. INT. 안산 경찰서 형사과 — 오전 (피의 밤 닷새째)
+
+한지석이 검은 양복 차림으로 접수대 앞에 서 있다. 왼쪽 관자놀이에 반창고. 신분증을 내민다.
+
+한지석		시화호 변사 건. 부검 감정서 보러 왔습니다.
+
+당직 형사(40대, 남)가 신분증과 한지석의 얼굴을 번갈아 본다. 키보드를 두드린다.
+
+당직 형사		그 건은 우리 손 떠났습니다. 그저께 중수청이 통째로 가져갔어요. 합동수사팀 만든다고.
+
+한지석		사본이라도 있을 거 아닙니까.
+
+당직 형사		서류고 사진이고 다 실어 갔습니다.
+
+한지석		인양 때 현장 사진은요. 형사과에서 찍었을 거 아닙니까.
+
+당직 형사		그것도 같이 갔어요.
+
+한지석		찍은 사람 휴대폰에는 남아 있겠죠.
+
+당직 형사가 키보드에서 손을 뗀다. 한지석을 다시 본다.
+
+당직 형사		형사님, 서울청 마약수사대시죠. 이 건이랑 무슨 관계세요.
+
+한지석		같은 날 밤에 저희 아버지가 돌아가셨습니다.
+
+당직 형사의 시선이 검은 양복으로 내려간다. 그가 의자를 조금 뒤로 뺀다.
+
+당직 형사		그럼 더 못 보여 드리죠. 관계인이시잖아요.
+
+접수대 뒤 화이트보드에 '시화호 변사'라고 적힌 줄이 있다. 그 위에 가로줄이 그어져 있고, 옆에 '중수청 이관'.
+
+한지석		부검은 누가 했습니까.
+
+당직 형사		부검의도 그쪽에서 정했어요. 우리는 들것만 들었습니다.
+
+한지석		들것 든 사람이 봤을 거 아닙니까. 몸에 뭐가 있었는지.
+
+당직 형사		(목소리를 낮춰) 물에서 사흘 있던 몸이에요. 배 지나간 자국이 있었다는 얘기만 들었습니다.
+
+당직 형사가 신분증을 접수대 위로 밀어 돌려준다.
+
+한지석이 신분증을 집는다. 화이트보드의 가로줄을 한 번 더 보고 돌아선다."""
+
+
+def _reorder_for_cache(prompt_text: str, movable: tuple = ()) -> str:
+    """[TASK] 머리말(비트마다 다름)을 뒤로 보내고, 회 단위로 같은 부분을 앞에 모은다.
+    movable: 공통부 안에 끼어 있는 비트 전용 블록(콜드 오프닝·클리프행어 지시) — 뒤로 옮긴다."""
+    i = prompt_text.find("\n[장르]")
+    j = prompt_text.find("[★★ 이번에 집필할 구간")
+    if i < 0 or j < 0 or j < i:
+        return prompt_text
+    task_head = prompt_text[:i].strip()
+    static = prompt_text[i:j].strip()
+    dynamic = prompt_text[j:]
+    for _blk in movable:
+        if _blk and _blk.strip() and _blk in static:
+            static = static.replace(_blk, "", 1)
+            dynamic = _blk.strip() + "\n\n" + dynamic
+    example_block = (
+        "\n\n[장면 예시 — 다른 작품·다른 회차의 원고다. 인물·사건·대사·소품을 가져오지 않는다]\n"
+        "추구 씬이 '첫 시도 → 막힘 → 다른 수 → 다시 막힘 → 작은 것 하나를 얻음'으로 펼쳐지는 모양만 본다.\n"
+        "주인공은 질문을 바꿔 가며 밀고, 막는 쪽은 매번 다른 이유로 막는다. 지문은 화면에 보이는 것만 쓴다.\n\n"
+        + PURSUIT_SCENE_EXAMPLE + "\n"
+    )
+    return static + example_block + "\n" + CACHE_BREAK + "\n\n" + task_head + "\n\n" + dynamic
+
+
 def build_write_episode_beat_prompt(
     inputs: dict, season_arc: str, episode_plan: str,
     ep_num: int, beat_num: int,
@@ -4225,7 +4301,7 @@ def build_write_episode_beat_prompt(
    - 캐릭터 전술: 바이블의 전술 목록과 일치하는지 확인.
 """
 
-    return f"""
+    _full_prompt = f"""
 [TASK] EP{ep_num} Beat {beat_num} 시나리오 집필 — {beat_info['name']}
 {beat_info['role']}
 
@@ -4467,6 +4543,7 @@ EP{ep_num} — Beat {beat_num}. {beat_info['name']}
 '이전 비트 그대로', '모두 유지'처럼 줄여 쓰지 않는다 — 다음 비트는 이 표만 받는다. 줄여 쓰면 값이 사라진다.
 {FACT_LEDGER_FORMAT.format(ep=ep_num, beat=beat_num)}
 """.strip()
+    return _reorder_for_cache(_full_prompt, movable=(cold_open_block, cliff_block))
 
 
 # ═══════════════════════════════════════════════════════════

@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 
-MODULE_BUILD = "v2.3.10"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
+MODULE_BUILD = "v2.3.11"   # main.py가 이전 모듈이 남아 있는지 확인하는 값
 JOBS = {}
 
 MAX_CONTINUATIONS = 4   # 출력 한도에서 끊겼을 때 이어쓰기 최대 횟수
@@ -130,9 +130,24 @@ def drop_session(sid: str):
     SESSIONS.pop(sid, None)
 
 
+CACHE_BREAK = "<<<CACHE_BREAK>>>"
+
+
+def user_content(prompt: str):
+    """★ v2.3.11 — 경계 표시가 있으면 그 앞을 캐시 블록으로 보낸다 (1시간 보관).
+    비트 사이에 작가가 원고를 읽는 시간이 5분을 넘기 쉬워서 1시간으로 둔다."""
+    if CACHE_BREAK not in (prompt or ""):
+        return prompt
+    pre, post = prompt.split(CACHE_BREAK, 1)
+    return [
+        {"type": "text", "text": pre, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+        {"type": "text", "text": post},
+    ]
+
+
 def _continuation_messages(prompt: str, full: str) -> list:
     return [
-        {"role": "user", "content": prompt},
+        {"role": "user", "content": user_content(prompt)},
         {"role": "assistant", "content": full},
         {"role": "user", "content": CONTINUE_INSTRUCTION},
     ]
@@ -140,7 +155,7 @@ def _continuation_messages(prompt: str, full: str) -> list:
 
 def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: str):
     full = job["text"]
-    messages = _continuation_messages(prompt, full) if full else [{"role": "user", "content": prompt}]
+    messages = _continuation_messages(prompt, full) if full else [{"role": "user", "content": user_content(prompt)}]
     continuations = 0
     retries = 0
     empty_retries = 0
@@ -162,6 +177,8 @@ def _run(client, job: dict, system: str, prompt: str, max_tokens: int, model: st
                 if usage is not None:
                     job["in"] += getattr(usage, "input_tokens", 0) or 0
                     job["out"] += getattr(usage, "output_tokens", 0) or 0
+                    job["cw"] = job.get("cw", 0) + (getattr(usage, "cache_creation_input_tokens", 0) or 0)
+                    job["cr"] = job.get("cr", 0) + (getattr(usage, "cache_read_input_tokens", 0) or 0)
             except Exception as exc:
                 if not is_retryable_error(exc):
                     raise
