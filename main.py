@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.17 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.18 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -440,6 +440,9 @@
   [패치 BJ] 회당 분량 상한 — 분당 450자(50분 22,500자), 비트마다 상한을 주고 씬별 기준보다 먼저 지키게 한다.
     2~8화 실측 3만~4만 자, 고쳐 쓴 1화 20,476자. 씬 분량 표에 회 기준 대비 비율을 함께 보인다.
     추구·적대 씬 기준 1,200~2,000자 → 800~1,600자 (1,200이면 고쳐 쓴 1화의 18씬이 얇음으로 걸렸다).
+★ v2.3.18 (2026-12-04) — 대사 첫머리 말줄임표 금지
+  [패치 BK] '…형.'처럼 말줄임표로 시작하는 대사, '…'만 있는 대사 줄을 쓰지 않게 한다 (집필 규칙 + 코드 삭제).
+    새로 쓰거나 고쳐 쓴 비트는 저장 전에, 예전 원고는 TXT·DOCX로 내보낼 때 지운다. 「왕게임」 2~8화 실측 94건.
 """
 
 import streamlit as st
@@ -456,7 +459,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.17":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.18":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -476,7 +479,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.17"
+_EXPECTED_BUILD = "v2.3.18"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -501,6 +504,7 @@ from prompt import (
     find_negative_action_lines,  # ★ v2.3.17
     build_negative_fix_prompt,
     apply_negative_fixes,
+    strip_leading_dialogue_ellipsis,  # ★ v2.3.18
     episode_char_budget,
     build_episode_review_prompt,
     build_fix_beat_prompt,
@@ -545,7 +549,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.17"
+ENGINE_VERSION = "v2.3.18"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2265,6 +2269,7 @@ def _autorun_worker(run: dict, client, ne: int, dur: int, genre: str, write_mode
                     _rep = _autorun_call(run, client, SYSTEM_PROMPT, build_negative_fix_prompt(_neg), 4000,
                                          write_model, f"EP{ep} Beat {b} 지문 손질 ({len(_neg)}건)")
                     text, _ = apply_negative_fixes(text, _neg, _rep)
+                text = strip_leading_dialogue_ellipsis(text)
                 with run["lock"]:
                     state["episode_beats"][key] = text
                     update_season_expression_db(state["season_expression_db"], text, ep, b,
@@ -2353,6 +2358,7 @@ def _autorun_review_episode(run, client, state, ep, plan, plan_model, write_mode
         fixed = _autorun_call(run, client, SYSTEM_PROMPT, fx_prompt, MAX_TOKENS_REWRITE, write_model, f"EP{ep} Beat {b} 고쳐 쓰기 ({len(found)}건)")
         done_fix.add(key)
         if fixed.strip():
+            fixed = strip_leading_dialogue_ellipsis(fixed)
             with run["lock"]:
                 beats[key] = fixed
                 state["season_expression_db"] = rebuild_expression_db(
@@ -2648,7 +2654,7 @@ def _get_locked_block() -> str:
 
 
 # ★ v2.1.1 — 비트 자가검증 메모 절단 (최종 산출물 메타 노출 방지)
-def strip_beat_meta(beat_text: str) -> str:
+def _strip_beat_meta_raw(beat_text: str) -> str:
     """비트 집필 결과에서 '---' 이후 자가검증 메모를 제거한다.
 
     배경: 비트 집필 프롬프트([OUTPUT] 사양)는 의도적으로 각 비트 본문
@@ -2675,6 +2681,11 @@ def strip_beat_meta(beat_text: str) -> str:
             return _re_prop.sub(r"\n-{3,}[ \t]*$", "", _body.rstrip()).rstrip()
     return beat_text.rstrip()
 
+
+
+def strip_beat_meta(beat_text: str) -> str:
+    """출력용 본문: 내부 메모를 떼고, 대사 첫머리 말줄임표를 지운다 (★ v2.3.18 — 예전 원고도 내보낼 때 정리)."""
+    return strip_leading_dialogue_ellipsis(_strip_beat_meta_raw(beat_text))
 
 def get_all_episode_text(ep: int) -> str:
     parts = []
@@ -5114,6 +5125,7 @@ if st.session_state["episode_plans"]:
                         _rep = stream_response(SYSTEM_PROMPT, build_negative_fix_prompt(_neg), 4000,
                                                label=f"EP{selected_ep} Beat {next_beat} 지문 손질")
                     result, _ = apply_negative_fixes(result, _neg, _rep)
+                result = strip_leading_dialogue_ellipsis(result)
                 st.session_state["episode_beats"][bk(selected_ep, next_beat)] = result
 
                 # ★ v2.0 — 시즌 표현 누적 DB 갱신
@@ -5177,7 +5189,7 @@ if st.session_state["episode_plans"]:
                 prompt = build_rewrite_prompt(original, rewrite_instruction, genre, character_bible=char_bible, locked_block=_get_locked_block())
                 with st.spinner(f"Beat {last_done}을 다시 쓰고 있습니다..."):
                     result = stream_response(SYSTEM_PROMPT, prompt, MAX_TOKENS_REWRITE)
-                st.session_state["episode_beats"][bk(selected_ep, last_done)] = result
+                st.session_state["episode_beats"][bk(selected_ep, last_done)] = strip_leading_dialogue_ellipsis(result)
                 # ★ v2.2.0 — 비트가 교체되었으므로 표현 누적 DB를 전체 재계산.
                 # 증분 누적만 하면 옛 원고의 어휘가 DB에 남아 카운터가 어긋난다.
                 _exempt = st.session_state.get("expression_exemptions") or []
@@ -5361,7 +5373,7 @@ if st.session_state["episode_plans"]:
                                     label=f"EP{selected_ep} Beat {_b} 고쳐 쓰기",
                                     target=["episode_beats", bk(selected_ep, _b)],
                                 )
-                            st.session_state["episode_beats"][bk(selected_ep, _b)] = _fixed
+                            st.session_state["episode_beats"][bk(selected_ep, _b)] = strip_leading_dialogue_ellipsis(_fixed)
                             _exempt = st.session_state.get("expression_exemptions") or []
                             _seed_names = (st.session_state.get("season_expression_db") or {}).get("_names") or []
                             st.session_state["season_expression_db"] = rebuild_expression_db(

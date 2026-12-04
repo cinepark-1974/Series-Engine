@@ -2295,7 +2295,7 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 import re as _re_v23
 
 # ★ 배포 직후 서버에 이전 모듈이 남아 있는지 main.py가 이 값으로 확인한다. 버전을 올릴 때 함께 올린다.
-MODULE_BUILD = "v2.3.17"
+MODULE_BUILD = "v2.3.18"
 
 # 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
 CTX_LIMITS = {
@@ -2783,6 +2783,31 @@ def apply_negative_fixes(beat_text: str, items: list, reply: str) -> tuple:
     if k < 0:
         return beat_text, 0
     return beat_text[:k] + body + beat_text[k + len(orig_body):], applied
+
+
+# ★ v2.3.18 — 대사 첫머리의 말줄임표('…형.', '…' 한 줄)를 지운다. 사람이 쓴 대본에는 거의 없는 AI 표시.
+#   「왕게임」 2~8화 실측 94건 (6화 64건). 프롬프트로 막고, 코드로 한 번 더 지운다.
+_LEAD_ELLIPSIS_RE = _re_v23.compile(
+    r"^(?P<head>[^\t\n]{1,20}\t+(?:\([^)\n]*\)\s*)?)(?:…|‥|\.{2,}|⋯)+\s*(?P<rest>.*)$"
+)
+
+
+def strip_leading_dialogue_ellipsis(text: str) -> str:
+    """대사 줄 첫머리의 말줄임표를 지운다. 말줄임표만 남는 대사 줄은 줄째 지운다.
+    (V.O.)·(F) 같은 꼬리표나 지시문만 남는 경우도 줄째 지운다. 대사 중간의 말줄임표는 두다."""
+    if not text:
+        return text
+    out = []
+    for line in text.split("\n"):
+        m = _LEAD_ELLIPSIS_RE.match(line)
+        if not m:
+            out.append(line)
+            continue
+        rest = m.group("rest").strip()
+        if not rest or _re_v23.fullmatch(r"(?:…|‥|\.|⋯|\s)*", rest):
+            continue  # 말줄임표뿐인 대사 → 줄째 삭제
+        out.append(m.group("head") + rest)
+    return "\n".join(out)
 
 
 def reference_scene_average(style_reference: str) -> int:
@@ -3947,6 +3972,8 @@ ACTION_LINE_RULES = """
 - 문장 조각을 강조에 쓴다 ('난간뿐이다.' '열다섯.'). 대신 한 씬에 두세 번까지.
 - 이름 없는 단역을 만들지 않는다. 대사가 있는 인물은 처음 나올 때 이름(나이, 성별)을 붙이고 대사 머리도 그 이름으로 쓴다.
   ('운반책', '당직 형사', '집주인'이 아니라 '운반책 염태오(20대, 남)', 대사 머리 '태오')
+- 대사를 말줄임표로 시작하지 않는다 ('…형.' ✗ → '형.'). 말줄임표만 있는 대사 줄('민국 …')도 쓰지 않는다.
+  말이 없는 순간은 지문으로 몸이 하는 일을 쓴다.
 
 [나쁜 지문 → 고친 지문]
 ✗ 한지석이 대답하지 않는다. 전송 버튼을 누른다. CLOSE UP — 화면. '전송 완료'. 시각은 23:47.
