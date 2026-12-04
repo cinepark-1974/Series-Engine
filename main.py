@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.14 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.15 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -428,6 +428,8 @@
   [패치 BF] 내부 메모를 1,500자 안의 다섯 줄로 줄였다 (EP3 실측: 메모가 본문의 2~3배, 출력 비용 대부분).
     확정 사실 표는 비트마다 바뀐 값만 적고 엔진이 합쳐 넘긴다. 직전 비트는 메모를 빼고 본문 끝만 넘긴다
     (이전에는 끝 2,500자를 잘라서 마지막 씬 대신 메모가 들어갔다).
+★ v2.3.15 (2026-12-04) — 자동 연속 집필에 통독 점검·고쳐 쓰기
+  [패치 BG] 회를 다 쓰면 통독 점검을 돌리고, 걸린 비트만 한 번 고쳐 쓴다. 이미 쓴 회를 범위에 넣으면 점검·고쳐 쓰기만 한다.
 """
 
 import streamlit as st
@@ -444,7 +446,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.14":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.15":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -464,7 +466,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.14"
+_EXPECTED_BUILD = "v2.3.15"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -529,7 +531,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.14"
+ENGINE_VERSION = "v2.3.15"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2071,7 +2073,7 @@ def stream_response(system: str, user_prompt: str, max_tokens: int, model: str =
 #   화면은 실행할 때마다 일꾼의 상태를 세션으로 옮겨 온다.
 # ══════════════════════════════════════════════
 AUTORUN_KEYS = ("episode_plans", "episode_beats", "beat_structure_types",
-                "season_expression_db", "episode_summaries", "usage_log")
+                "season_expression_db", "episode_summaries", "usage_log", "episode_reviews")
 
 
 def _usage_cost(u: dict) -> float:
@@ -2256,6 +2258,11 @@ def _autorun_worker(run: dict, client, ne: int, dur: int, genre: str, write_mode
                             break
                     state["beat_structure_types"] = bst
                 _save()
+            # ★ v2.3.15 — 회가 끝나면 통독 점검 → 걸린 비트만 한 번 고쳐 쓰기
+            if run.get("review"):
+                _autorun_review_episode(run, client, state, ep, plan, plan_model, write_model, _save, _halt)
+                if run.get("end_reason"):
+                    return
         run["end_reason"] = f"EP{run['from']}~EP{run['to']} 집필을 마쳤습니다."
     except BaseException as exc:
         run["error"] = "%s: %s" % (type(exc).__name__, exc)
@@ -2269,10 +2276,74 @@ def _autorun_worker(run: dict, client, ne: int, dur: int, genre: str, write_mode
             pass
 
 
-def start_autorun(ep_from: int, ep_to: int, cap: float) -> dict:
+def _autorun_review_episode(run, client, state, ep, plan, plan_model, write_model, _save, _halt):
+    """★ v2.3.15 — 통독 점검 버튼과 고쳐 쓰기 버튼을 화면 없이 차례로 실행한다."""
+    beats = state["episode_beats"]
+    written = [b for b in range(8) if bk(ep, b) in beats]
+    if not written:
+        return
+    reviews = state.get("episode_reviews")
+    if not isinstance(reviews, dict):
+        reviews = {}
+        state["episode_reviews"] = reviews
+    if not reviews.get(str(ep)):
+        if _halt():
+            return
+        script = assemble_episode_script(beats, ep)
+        bible = (state.get("inputs") or {}).get("characters", "")
+        speech = select_character_blocks(bible, focus_text=script) if bible else ""
+        gap_txt = "\n".join(f"- {g}" for g in parse_plan_gaps(plan))
+        dec = _state_gap_decision(state, ep)
+        if dec:
+            gap_txt = (gap_txt + "\n" if gap_txt else "") + "[작가가 정한 사실]\n" + dec
+        rv_prompt = build_episode_review_prompt(
+            script, ep, plan_head=extract_plan_head(plan),
+            fact_ledger=latest_fact_ledger(beats, ep, max(written) + 1),
+            locked_block=_state_locked_block(state), gap_block=gap_txt, speech_rules=speech,
+            author_storyline=extract_episode_storyline((state.get("inputs") or {}).get("structure", ""), ep),
+        )
+        rv = _autorun_call(run, client, PLAN_SYSTEM_PROMPT, rv_prompt, MAX_TOKENS_PLAN, plan_model, f"EP{ep} 통독 점검")
+        with run["lock"]:
+            reviews[str(ep)] = rv
+        _save()
+    review = reviews.get(str(ep), "")
+    types_now = plan_scene_types(plan)
+    done_fix = run.setdefault("fixed", set())
+    for b in written:
+        key = bk(ep, b)
+        if key in done_fix:
+            continue
+        scene_nums = [x["num"] for x in measure_scenes(beats[key])]
+        found = review_findings_for_beat(review, scene_nums) + length_findings(beats[key], types_now)
+        if not found:
+            continue
+        if _halt():
+            return
+        orig = beats[key]
+        bible = (state.get("inputs") or {}).get("characters", "")
+        fx_prompt = build_fix_beat_prompt(
+            orig, found, ep, b,
+            fact_ledger=latest_fact_ledger(beats, ep, max(written) + 1),
+            locked_block=_state_locked_block(state),
+            character_block=select_character_blocks(bible, focus_text=orig) if bible else "",
+            plan_section=extract_beat_plan_section(plan, b), plan_head=extract_plan_head(plan),
+        )
+        fixed = _autorun_call(run, client, SYSTEM_PROMPT, fx_prompt, MAX_TOKENS_REWRITE, write_model, f"EP{ep} Beat {b} 고쳐 쓰기 ({len(found)}건)")
+        done_fix.add(key)
+        if fixed.strip():
+            with run["lock"]:
+                beats[key] = fixed
+                state["season_expression_db"] = rebuild_expression_db(
+                    beats, exemptions=state.get("expression_exemptions") or [],
+                    seed_names=(state.get("season_expression_db") or {}).get("_names") or [],
+                )
+            _save()
+
+
+def start_autorun(ep_from: int, ep_to: int, cap: float, review: bool = False) -> dict:
     """세션의 현재 상태를 복사해 일꾼을 띄운다. 이 호출은 화면(메인 스레드)에서만 한다."""
     state = {k: copy.deepcopy(st.session_state.get(k)) for k in _BACKUP_KEYS}
-    for k in ("episode_plans", "episode_beats", "beat_structure_types", "season_expression_db", "episode_summaries"):
+    for k in ("episode_plans", "episode_beats", "beat_structure_types", "season_expression_db", "episode_summaries", "episode_reviews"):
         if not isinstance(state.get(k), dict):
             state[k] = {}
     state["episode_plans"] = {int(a): v for a, v in state["episode_plans"].items()}
@@ -2280,7 +2351,7 @@ def start_autorun(ep_from: int, ep_to: int, cap: float) -> dict:
         "id": uuid.uuid4().hex[:12], "from": int(ep_from), "to": int(ep_to), "cap": float(cap),
         "cost": 0.0, "state": state, "lock": threading.Lock(), "ver": 0,
         "log": [], "now": "", "done": False, "error": "", "end_reason": "",
-        "stop_req": False, "sid": st.session_state.get("_sid", ""),
+        "stop_req": False, "sid": st.session_state.get("_sid", ""), "review": bool(review),
         "started": time.time(), "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
     _jobs.AUTORUNS[run["id"]] = run
@@ -4748,6 +4819,7 @@ if st.session_state["episode_plans"]:
             st.session_state.setdefault("ar_from", int(_first_open))
             st.session_state.setdefault("ar_to", _ne_ar)
             st.session_state.setdefault("ar_cap", 60)
+            st.session_state.setdefault("ar_review", True)
             _a1, _a2, _a3 = st.columns(3)
             with _a1:
                 st.number_input("시작 회", min_value=1, max_value=_ne_ar, step=1, key="ar_from")
@@ -4755,12 +4827,13 @@ if st.session_state["episode_plans"]:
                 st.number_input("끝 회", min_value=1, max_value=_ne_ar, step=1, key="ar_to")
             with _a3:
                 st.number_input("비용 상한 ($)", min_value=1, max_value=500, step=5, key="ar_cap")
+            st.checkbox("회마다 통독 점검 후 걸린 비트를 한 번 고쳐 쓴다 (이미 쓴 회는 점검·고쳐 쓰기만 한다)", key="ar_review")
             _ar_ok = int(st.session_state["ar_to"]) >= int(st.session_state["ar_from"]) and not st.session_state.get("_job_id")
             if st.button("🚀 자동 연속 집필 시작", key="ar_start", type="primary",
                          use_container_width=True, disabled=not _ar_ok):
                 if not st.session_state.get("_sid"):
                     st.session_state["_sid"] = uuid.uuid4().hex[:16]
-                _run = start_autorun(st.session_state["ar_from"], st.session_state["ar_to"], st.session_state["ar_cap"])
+                _run = start_autorun(st.session_state["ar_from"], st.session_state["ar_to"], st.session_state["ar_cap"], review=st.session_state.get("ar_review", True))
                 st.session_state["_autorun_id"] = _run["id"]
                 try:
                     st.query_params["run"] = _run["id"]
