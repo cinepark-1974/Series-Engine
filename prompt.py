@@ -2295,7 +2295,7 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 import re as _re_v23
 
 # ★ 배포 직후 서버에 이전 모듈이 남아 있는지 main.py가 이 값으로 확인한다. 버전을 올릴 때 함께 올린다.
-MODULE_BUILD = "v2.3.16"
+MODULE_BUILD = "v2.3.17"
 
 # 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
 CTX_LIMITS = {
@@ -2504,8 +2504,8 @@ SCENE_TYPES = ("추구", "적대", "통보", "소개", "심기")
 
 # 유형별 분량 기준 (글자 수). 기준 원고가 있으면 그 실측값을 함께 알려 준다.
 SCENE_LENGTH_BY_TYPE = {
-    "추구": (1200, 2000),
-    "적대": (1200, 2000),
+    "추구": (800, 1600),   # ★ v2.3.17 — 1,200→800. 고쳐 쓴 EP1 v3.1 기준 (1,200이면 그 원고의 18씬이 얇음으로 걸렸다)
+    "적대": (800, 1600),
     "통보": (600, 900),
     "소개": (600, 900),
     "심기": (200, 500),
@@ -2684,6 +2684,105 @@ def length_findings(beat_text: str, scene_types: dict) -> list:
                 f"씬 설계 카드의 '수'를 끝까지 펼친다. 시도와 막힘을 한 번 더 넣는다"
             )
     return out
+
+
+# ★ v2.3.17 — 회당 분량 상한. 사람이 고쳐 쓴 「왕게임」 EP1 v3.1이 50분에 20,476자(분당 약 410자).
+#   엔진 2~8화는 3만~4만 자로 1.5~2배였다. 분당 450자를 기준으로 비트마다 상한을 준다.
+EPISODE_CHARS_PER_MIN = 450
+BEAT_LENGTH_WEIGHTS = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.6]
+
+
+def beat_char_budget(duration, beat_num: int) -> int:
+    try:
+        d = int(duration)
+    except (TypeError, ValueError):
+        d = 50
+    total = d * EPISODE_CHARS_PER_MIN
+    w = BEAT_LENGTH_WEIGHTS[beat_num] if 0 <= beat_num < len(BEAT_LENGTH_WEIGHTS) else 1.0
+    return int(round(total * w / sum(BEAT_LENGTH_WEIGHTS), -1))
+
+
+def episode_char_budget(duration) -> int:
+    try:
+        return int(duration) * EPISODE_CHARS_PER_MIN
+    except (TypeError, ValueError):
+        return 50 * EPISODE_CHARS_PER_MIN
+
+
+# ★ v2.3.17 — 찍을 수 없는 지문(하지 않는 것을 쓴 문장)을 코드로 찾는다.
+#   통독 점검 실측: 회마다 37~75건으로 가장 많은 위반. 프롬프트 규칙 (8)만으로는 줄지 않았다.
+_NEG_END_RE = _re_v23.compile(r"(?:지|진|치)\s*(?:않는다|않았다|않고 있다|못한다)$|(?:아무 말도|대답을?|대답도)\s*(?:하지 않는다|없다)$|말이 없다$")
+_SKIP_LINE_RE = _re_v23.compile(r"^\s*(?:S#\d+|INT\.|EXT\.|INSERT|\[/?INSERT|CUT TO|CLOSE|FADE|DISSOLVE|═|---|--- TITLE|\*\*내부 메모)")
+
+
+def find_negative_action_lines(beat_text: str) -> list:
+    """비트 본문의 지문에서 '~하지 않는다'로 끝나는 문장을 돌려준다. 대사 줄과 화면 문구는 보지 않는다.
+    돌려주는 값: [{"sentence": 문장, "context": 같은 줄의 앞 문장 또는 앞 줄}]"""
+    body = split_beat_text(beat_text or "")[0] if beat_text else ""
+    out, prev_line, in_insert = [], "", False
+    for line in body.split("\n"):
+        s = line.strip()
+        if s.startswith("INSERT"):
+            in_insert = True
+        if s.startswith("[/INSERT]"):
+            in_insert = False
+            continue
+        if not s or "\t" in line or in_insert or _SKIP_LINE_RE.match(s) or s.startswith(("'", '"', "(")):
+            prev_line = s or prev_line
+            continue
+        sentences = [x for x in _re_v23.split(r"(?<=[.!?])\s+", s) if x.strip()]
+        for i, sen in enumerate(sentences):
+            core = sen.strip().rstrip(".!?…").strip()
+            if _NEG_END_RE.search(core):
+                ctx = sentences[i - 1] if i > 0 else prev_line
+                out.append({"sentence": sen.strip(), "context": ctx[:120]})
+        prev_line = s
+    return out
+
+
+def build_negative_fix_prompt(items: list) -> str:
+    """찍을 수 없는 지문만 한 줄씩 고치게 한다. 비트 전체를 다시 쓰지 않는다 (출력이 짧아 싸다)."""
+    rows = []
+    for i, it in enumerate(items, 1):
+        rows.append(f"{i}) 앞: {it.get('context', '')}\n   고칠 문장: {it['sentence']}")
+    return (
+        "아래는 드라마 대본의 지문 가운데 '하지 않는 것'을 쓴 문장들이다. 카메라는 하지 않는 것을 찍을 수 없다.\n"
+        "각 문장을 그 순간 인물의 몸이 실제로 하는 일, 또는 화면에 보이는 것으로 바꿔 한 문장으로 다시 쓴다.\n\n"
+        "규칙\n"
+        "- 현재형, 힘 있는 동사. 원문과 길이가 비슷하게.\n"
+        "- 새 정보, 새 인물, 새 소품, 속마음, 감정 이름을 넣지 않는다.\n"
+        "- 대답하지 않는 순간이면 그 사이 몸이 하는 일을 쓴다 (예: '대답하지 않는다' → '화면을 넘기고 있다').\n"
+        "- 앞 문장과 같은 동작을 되풀이하지 않는다.\n"
+        "- 빼도 장면이 그대로 서는 문장이면 '(삭제)'라고 쓴다.\n\n"
+        "출력 형식 (이 형식만. 머리말·설명 없이)\n"
+        "1) 고친 문장\n2) 고친 문장\n...\n\n"
+        + "\n".join(rows)
+    )
+
+
+def apply_negative_fixes(beat_text: str, items: list, reply: str) -> tuple:
+    """모델의 답을 원고에 반영한다. 본문만 고치고 내부 메모는 그대로 둔다. (고친 원고, 반영 건수)"""
+    fixes = {}
+    for line in (reply or "").split("\n"):
+        m = _re_v23.match(r"\s*(\d+)\s*[).]\s*(.+?)\s*$", line)
+        if m:
+            fixes[int(m.group(1))] = m.group(2).strip()
+    orig_body = split_beat_text(beat_text)[0] or beat_text
+    body = orig_body
+    applied = 0
+    for i, it in enumerate(items, 1):
+        new = fixes.get(i)
+        old = it["sentence"]
+        if not new or old not in body:
+            continue
+        body = body.replace(old, "" if new.strip("() ") == "삭제" else new, 1)
+        applied += 1
+    body = _re_v23.sub(r"[ \t]+\n", "\n", body)
+    body = _re_v23.sub(r"\n[ ]+", "\n", body)
+    k = beat_text.find(orig_body)
+    if k < 0:
+        return beat_text, 0
+    return beat_text[:k] + body + beat_text[k + len(orig_body):], applied
 
 
 def reference_scene_average(style_reference: str) -> int:
@@ -4085,7 +4184,7 @@ def build_write_episode_beat_prompt(
         for _n in _beat_nums:
             _t = _types.get(_n)
             if _t in ("추구", "적대"):
-                _len_lines.append(f"  · S#{_n} ({_t}): 1,200자 이상. 대사가 열 번 넘게 오간다. 첫 시도가 막힌 뒤의 다른 수까지 쓴다.")
+                _len_lines.append(f"  · S#{_n} ({_t}): 800~1,600자. 첫 시도가 막힌 뒤의 다른 수까지 쓴다.")
             elif _t == "통보":
                 _len_lines.append(f"  · S#{_n} (통보): 600자 안팎.")
             elif _t:
@@ -4095,6 +4194,13 @@ def build_write_episode_beat_prompt(
                 "- 씬별 분량 (교차 편집 묶음의 조각은 예외):\n" + "\n".join(_len_lines) + "\n"
                 "  추구·적대 씬을 카드의 '수' 한 줄씩만 옮겨 적고 끝내지 않는다. 한 수마다 대사가 두세 번 오간다.\n"
             )
+    # ★ v2.3.17 — 비트 분량 상한 (씬별 기준보다 먼저)
+    _bud = beat_char_budget(duration, beat_num)
+    final_rules_block += (
+        f"- ★ 이 비트 본문 분량: 약 {_bud:,}자, 많아도 {int(_bud * 1.2):,}자 (내부 메모 제외). 50분물 한 회는 약 {episode_char_budget(duration):,}자다.\n"
+        "  씬별 기준과 부딪히면 이 상한이 먼저다. 통보·심기 씬을 줄이고, 추구·적대 씬은 지문을 줄인다.\n"
+        "  대사가 오가는 횟수(시도와 막힘)는 줄이지 않는다. 씬을 새로 만들지 않는다.\n"
+    )
     if _plan_head.get("goal"):
         final_rules_block += (
             f"- 에피소드 목표: {_plan_head['goal']}\n"
@@ -4510,7 +4616,7 @@ def build_write_episode_beat_prompt(
 [분량 기준]
 1. 씬 플랜에서 Beat {beat_num}의 씬들을 찾아 전부 집필.
 2. ★ v2.3.8 — 분량은 씬 유형으로 정한다 (비트 전체의 글자 수로 맞추지 않는다).
-   - 추구 씬·적대 씬: 1,200~2,000자. 시도와 막힘이 두 번 이상 오간다. 대사 6~12회 교환.
+   - 추구 씬·적대 씬: 800~1,600자. 시도와 막힘이 두 번 이상 오간다. 대사 6~12회 교환.
    - 통보 씬: 600~900자. 소개는 단독 씬으로 쓰지 않는다.
    - 심기 씬·[BR] 호흡 씬·[CUT] 컷어웨이: 200~500자. 짧지만 이미지가 강해야 한다.
    - 교차 편집 묶음 안의 조각: 150~400자씩.{ref_len_line}
