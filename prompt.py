@@ -2295,7 +2295,7 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 import re as _re_v23
 
 # ★ 배포 직후 서버에 이전 모듈이 남아 있는지 main.py가 이 값으로 확인한다. 버전을 올릴 때 함께 올린다.
-MODULE_BUILD = "v2.3.15"
+MODULE_BUILD = "v2.3.16"
 
 # 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
 CTX_LIMITS = {

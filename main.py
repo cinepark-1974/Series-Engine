@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.15 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.16 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -430,6 +430,9 @@
     (이전에는 끝 2,500자를 잘라서 마지막 씬 대신 메모가 들어갔다).
 ★ v2.3.15 (2026-12-04) — 자동 연속 집필에 통독 점검·고쳐 쓰기
   [패치 BG] 회를 다 쓰면 통독 점검을 돌리고, 걸린 비트만 한 번 고쳐 쓴다. 이미 쓴 회를 범위에 넣으면 점검·고쳐 쓰기만 한다.
+★ v2.3.16 (2026-12-04) — 자동 연속 집필 '점검만' 모드
+  [패치 BH] 회를 다 쓴 뒤 안 함 / 점검만 / 점검 후 고쳐 쓰기 중에서 고른다. 기본은 점검만 (작가가 직접 고친다).
+    EP2 실측: 비트마다 14~17건이 걸려 고쳐 쓰기가 비트당 $0.4~1.3, 회당 약 $8.
 """
 
 import streamlit as st
@@ -446,7 +449,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.15":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.16":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -466,7 +469,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.15"
+_EXPECTED_BUILD = "v2.3.16"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -531,7 +534,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.15"
+ENGINE_VERSION = "v2.3.16"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2306,6 +2309,8 @@ def _autorun_review_episode(run, client, state, ep, plan, plan_model, write_mode
         with run["lock"]:
             reviews[str(ep)] = rv
         _save()
+    if run.get("review") != "fix":
+        return  # ★ v2.3.16 — '점검만': 걸린 문장 목록만 남기고 원고는 작가가 고친다
     review = reviews.get(str(ep), "")
     types_now = plan_scene_types(plan)
     done_fix = run.setdefault("fixed", set())
@@ -2340,7 +2345,7 @@ def _autorun_review_episode(run, client, state, ep, plan, plan_model, write_mode
             _save()
 
 
-def start_autorun(ep_from: int, ep_to: int, cap: float, review: bool = False) -> dict:
+def start_autorun(ep_from: int, ep_to: int, cap: float, review: str = "") -> dict:
     """세션의 현재 상태를 복사해 일꾼을 띄운다. 이 호출은 화면(메인 스레드)에서만 한다."""
     state = {k: copy.deepcopy(st.session_state.get(k)) for k in _BACKUP_KEYS}
     for k in ("episode_plans", "episode_beats", "beat_structure_types", "season_expression_db", "episode_summaries", "episode_reviews"):
@@ -2351,7 +2356,7 @@ def start_autorun(ep_from: int, ep_to: int, cap: float, review: bool = False) ->
         "id": uuid.uuid4().hex[:12], "from": int(ep_from), "to": int(ep_to), "cap": float(cap),
         "cost": 0.0, "state": state, "lock": threading.Lock(), "ver": 0,
         "log": [], "now": "", "done": False, "error": "", "end_reason": "",
-        "stop_req": False, "sid": st.session_state.get("_sid", ""), "review": bool(review),
+        "stop_req": False, "sid": st.session_state.get("_sid", ""), "review": review or "",
         "started": time.time(), "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
     _jobs.AUTORUNS[run["id"]] = run
@@ -4819,7 +4824,7 @@ if st.session_state["episode_plans"]:
             st.session_state.setdefault("ar_from", int(_first_open))
             st.session_state.setdefault("ar_to", _ne_ar)
             st.session_state.setdefault("ar_cap", 60)
-            st.session_state.setdefault("ar_review", True)
+            st.session_state.setdefault("ar_review_mode", "점검만")
             _a1, _a2, _a3 = st.columns(3)
             with _a1:
                 st.number_input("시작 회", min_value=1, max_value=_ne_ar, step=1, key="ar_from")
@@ -4827,13 +4832,19 @@ if st.session_state["episode_plans"]:
                 st.number_input("끝 회", min_value=1, max_value=_ne_ar, step=1, key="ar_to")
             with _a3:
                 st.number_input("비용 상한 ($)", min_value=1, max_value=500, step=5, key="ar_cap")
-            st.checkbox("회마다 통독 점검 후 걸린 비트를 한 번 고쳐 쓴다 (이미 쓴 회는 점검·고쳐 쓰기만 한다)", key="ar_review")
+            st.radio(
+                "회를 다 쓴 뒤 (이미 쓴 회를 범위에 넣으면 이것만 합니다)",
+                ["안 함", "점검만", "점검 후 걸린 비트 고쳐 쓰기"],
+                key="ar_review_mode", horizontal=True,
+                help="점검만: 통독 점검 결과(걸린 문장 목록)만 남기고 원고는 그대로 둡니다. "
+                     "고쳐 쓰기: 걸린 비트를 한 번씩 고쳐 씁니다 (비트당 $0.4~1.3).",
+            )
             _ar_ok = int(st.session_state["ar_to"]) >= int(st.session_state["ar_from"]) and not st.session_state.get("_job_id")
             if st.button("🚀 자동 연속 집필 시작", key="ar_start", type="primary",
                          use_container_width=True, disabled=not _ar_ok):
                 if not st.session_state.get("_sid"):
                     st.session_state["_sid"] = uuid.uuid4().hex[:16]
-                _run = start_autorun(st.session_state["ar_from"], st.session_state["ar_to"], st.session_state["ar_cap"], review=st.session_state.get("ar_review", True))
+                _run = start_autorun(st.session_state["ar_from"], st.session_state["ar_to"], st.session_state["ar_cap"], review={"점검만": "check", "점검 후 걸린 비트 고쳐 쓰기": "fix"}.get(st.session_state.get("ar_review_mode"), ""))
                 st.session_state["_autorun_id"] = _run["id"]
                 try:
                     st.query_params["run"] = _run["id"]
