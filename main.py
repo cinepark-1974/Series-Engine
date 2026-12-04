@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.16 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.17 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -433,6 +433,13 @@
 ★ v2.3.16 (2026-12-04) — 자동 연속 집필 '점검만' 모드
   [패치 BH] 회를 다 쓴 뒤 안 함 / 점검만 / 점검 후 고쳐 쓰기 중에서 고른다. 기본은 점검만 (작가가 직접 고친다).
     EP2 실측: 비트마다 14~17건이 걸려 고쳐 쓰기가 비트당 $0.4~1.3, 회당 약 $8.
+★ v2.3.17 (2026-12-04) — 찍을 수 없는 지문을 코드로 잡는다 + 회당 분량 상한
+  [패치 BI] 비트를 쓰자마자 '~하지 않는다'로 끝나는 지문을 코드가 찾아, 그 문장만 한 줄씩 고치게 한다 (비트 재집필 없음).
+    자동 연속 집필·수동 집필 모두. 이미 쓴 회는 '🧹 지문 손질' 버튼으로 회당 한 번에 고친다.
+    통독 점검 실측: 2~8화 회마다 37~75건, 위반 1위. 프롬프트 규칙 (8)만으로는 줄지 않았다.
+  [패치 BJ] 회당 분량 상한 — 분당 450자(50분 22,500자), 비트마다 상한을 주고 씬별 기준보다 먼저 지키게 한다.
+    2~8화 실측 3만~4만 자, 고쳐 쓴 1화 20,476자. 씬 분량 표에 회 기준 대비 비율을 함께 보인다.
+    추구·적대 씬 기준 1,200~2,000자 → 800~1,600자 (1,200이면 고쳐 쓴 1화의 18씬이 얇음으로 걸렸다).
 """
 
 import streamlit as st
@@ -449,7 +456,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.16":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.17":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -469,7 +476,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.16"
+_EXPECTED_BUILD = "v2.3.17"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -491,6 +498,10 @@ from prompt import (
     assemble_episode_script,
     review_findings_for_beat,
     length_findings,
+    find_negative_action_lines,  # ★ v2.3.17
+    build_negative_fix_prompt,
+    apply_negative_fixes,
+    episode_char_budget,
     build_episode_review_prompt,
     build_fix_beat_prompt,
     select_character_blocks,
@@ -534,7 +545,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.16"
+ENGINE_VERSION = "v2.3.17"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2248,6 +2259,12 @@ def _autorun_worker(run: dict, client, ne: int, dur: int, genre: str, write_mode
                     open_gaps=parse_plan_gaps(plan),
                 )
                 text = _autorun_call(run, client, SYSTEM_PROMPT, prompt, MAX_TOKENS_BEAT, write_model, f"EP{ep} Beat {b} 집필")
+                # ★ v2.3.17 — 찍을 수 없는 지문은 그 문장만 바로 고친다 (비트 전체를 다시 쓰지 않는다)
+                _neg = find_negative_action_lines(text)
+                if _neg and not _halt():
+                    _rep = _autorun_call(run, client, SYSTEM_PROMPT, build_negative_fix_prompt(_neg), 4000,
+                                         write_model, f"EP{ep} Beat {b} 지문 손질 ({len(_neg)}건)")
+                    text, _ = apply_negative_fixes(text, _neg, _rep)
                 with run["lock"]:
                     state["episode_beats"][key] = text
                     update_season_expression_db(state["season_expression_db"], text, ep, b,
@@ -5090,6 +5107,13 @@ if st.session_state["episode_plans"]:
                         label=f"EP{selected_ep} Beat {next_beat} 집필",
                         target=["episode_beats", bk(selected_ep, next_beat)],
                     )
+                # ★ v2.3.17 — 찍을 수 없는 지문은 그 문장만 바로 고친다
+                _neg = find_negative_action_lines(result)
+                if _neg:
+                    with st.spinner(f"찍을 수 없는 지문 {len(_neg)}건을 고치고 있습니다..."):
+                        _rep = stream_response(SYSTEM_PROMPT, build_negative_fix_prompt(_neg), 4000,
+                                               label=f"EP{selected_ep} Beat {next_beat} 지문 손질")
+                    result, _ = apply_negative_fixes(result, _neg, _rep)
                 st.session_state["episode_beats"][bk(selected_ep, next_beat)] = result
 
                 # ★ v2.0 — 시즌 표현 누적 DB 갱신
@@ -5196,8 +5220,9 @@ if st.session_state["episode_plans"]:
                             "기준": f"{_lo:,}~{_hi:,}" if _lo else "-", "판정": _flag,
                         })
                         _total += _sc["chars"]
+                _ep_bud = episode_char_budget(st.session_state.get("duration", 50))
                 st.caption(
-                    f"본문 합계 {_total:,}자 · 씬 {len(_rows)}개"
+                    f"본문 합계 {_total:,}자 (회 기준 약 {_ep_bud:,}자, {_total / max(_ep_bud, 1):.0%}) · 씬 {len(_rows)}개"
                     + (f" · 기준보다 얇은 씬: {', '.join(f'S#{n}' for n in _thin)}" if _thin else "")
                 )
                 st.dataframe(_rows, hide_index=True)
@@ -5208,6 +5233,40 @@ if st.session_state["episode_plans"]:
                 if _bad_names:
                     st.warning("실제 방송사·신문사 이름이 들어 있습니다 — " + " / ".join(_bad_names))
 
+            # ★ v2.3.17 — 이미 쓴 회의 찍을 수 없는 지문을 한 번에 손질 (회당 호출 1회, 문장만 고친다)
+            _neg_by_beat = {_b: find_negative_action_lines(_ep_beats_all[bk(selected_ep, _b)]) for _b in _written}
+            _neg_total = sum(len(v) for v in _neg_by_beat.values())
+            if _neg_total:
+                if st.button(
+                    f"🧹 EP{selected_ep} 찍을 수 없는 지문 손질 — {_neg_total}건 ('~하지 않는다' 지문만 고칩니다)",
+                    key=f"negfix_btn_{selected_ep}", use_container_width=True, disabled=_AR_BUSY,
+                ):
+                    _items, _owner = [], []
+                    for _b, _lst in _neg_by_beat.items():
+                        for _it in _lst:
+                            _items.append(_it)
+                            _owner.append(_b)
+                    with st.spinner(f"EP{selected_ep}의 지문 {_neg_total}건을 고치고 있습니다..."):
+                        _rep = stream_response(SYSTEM_PROMPT, build_negative_fix_prompt(_items), 8000,
+                                               label=f"EP{selected_ep} 지문 손질 ({_neg_total}건)")
+                    # 답의 번호를 비트별 번호로 나눠 반영한다
+                    _fix_lines = {}
+                    for _ln in (_rep or "").split("\n"):
+                        _m = re.match(r"\s*(\d+)\s*[).]\s*(.+?)\s*$", _ln)
+                        if _m:
+                            _fix_lines[int(_m.group(1))] = _m.group(2)
+                    _beats_new = dict(st.session_state["episode_beats"])
+                    for _b in _neg_by_beat:
+                        _sub, _sub_rep = [], []
+                        for _i, (_it, _ob) in enumerate(zip(_items, _owner), 1):
+                            if _ob == _b and _i in _fix_lines:
+                                _sub.append(_it)
+                                _sub_rep.append(f"{len(_sub)}) {_fix_lines[_i]}")
+                        if _sub:
+                            _beats_new[bk(selected_ep, _b)], _ = apply_negative_fixes(
+                                _beats_new[bk(selected_ep, _b)], _sub, "\n".join(_sub_rep))
+                    st.session_state["episode_beats"] = _beats_new
+                    st.rerun()
             st.markdown('<div class="cl">📖 통독 점검</div>', unsafe_allow_html=True)
             st.caption(
                 "집필과 다른 호출이 원고를 처음부터 읽고, 규칙을 어긴 문장을 그대로 옮겨 적습니다. "
