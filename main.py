@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.18 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.19 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -443,6 +443,11 @@
 ★ v2.3.18 (2026-12-04) — 대사 첫머리 말줄임표 금지
   [패치 BK] '…형.'처럼 말줄임표로 시작하는 대사, '…'만 있는 대사 줄을 쓰지 않게 한다 (집필 규칙 + 코드 삭제).
     새로 쓰거나 고쳐 쓴 비트는 저장 전에, 예전 원고는 TXT·DOCX로 내보낼 때 지운다. 「왕게임」 2~8화 실측 94건.
+★ v2.3.19 (2026-12-04) — 기획 자료가 비면 멈춘다
+  [패치 BL] 「왕게임」 사고: 자동 집필에 ?run=만으로 다시 붙은 새 세션은 비트·플랜만 옮겨 오고 입력 칸·시즌 아크·LOCKED는
+    비어 있었다. 그 세션에서 받은 백업으로 다시 시작해 EP4 Beat 6~7과 EP5~8이 기획 자료 없이 쓰였다.
+    다시 붙을 때 세션에 기획 자료가 없으면 자동 집필의 전체 상태를 되돌린다.
+  [패치 BM] 시즌 아크·로그라인·캐릭터·스토리라인 가운데 하나라도 비면 씬 플랜 생성·비트 집필·자동 연속 집필을 막고 알린다.
 """
 
 import streamlit as st
@@ -459,7 +464,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.18":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.19":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -479,7 +484,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.18"
+_EXPECTED_BUILD = "v2.3.19"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -549,7 +554,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.18"
+ENGINE_VERSION = "v2.3.19"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2090,6 +2095,20 @@ def stream_response(system: str, user_prompt: str, max_tokens: int, model: str =
 #   이 일꾼 스레드는 '다음에 무엇을 쓸지'만 정한다. 세션(st.session_state)은 건드리지 않는다.
 #   화면은 실행할 때마다 일꾼의 상태를 세션으로 옮겨 온다.
 # ══════════════════════════════════════════════
+def missing_planning_data(state: dict) -> list:
+    """★ v2.3.19 — 씬 플랜·비트 집필에 꼭 필요한 기획 자료가 비었는지 본다. 빈 항목 이름을 돌려준다.
+    「왕게임」 사고: 자동 집필을 다시 붙이는 과정에서 입력 칸·시즌 아크·LOCKED가 빈 채로 EP5~8을 썼고,
+    엔진은 경고문만 적고 계속 진행해 기획안과 다른 네 회가 나왔다. 이제 비어 있으면 멈춘다."""
+    miss = []
+    inp = (state or {}).get("inputs") or {}
+    if not ((state or {}).get("season_arc") or "").strip():
+        miss.append("시즌 아크")
+    for key, name in (("logline", "로그라인"), ("characters", "캐릭터"), ("structure", "스토리라인")):
+        if not (inp.get(key) or "").strip():
+            miss.append(name)
+    return miss
+
+
 AUTORUN_KEYS = ("episode_plans", "episode_beats", "beat_structure_types",
                 "season_expression_db", "episode_summaries", "usage_log", "episode_reviews")
 
@@ -2201,6 +2220,10 @@ def _autorun_worker(run: dict, client, ne: int, dur: int, genre: str, write_mode
         return False
 
     try:
+        _miss = missing_planning_data(state)
+        if _miss:
+            run["end_reason"] = "기획 자료가 비어 있어 시작하지 않았습니다 — " + ", ".join(_miss) + ". 백업을 다시 불러오세요."
+            return
         for ep in range(run["from"], run["to"] + 1):
             plans = state["episode_plans"]
             if ep not in plans:
@@ -2375,6 +2398,9 @@ def start_autorun(ep_from: int, ep_to: int, cap: float, review: str = "") -> dic
         if not isinstance(state.get(k), dict):
             state[k] = {}
     state["episode_plans"] = {int(a): v for a, v in state["episode_plans"].items()}
+    _miss = missing_planning_data(state)
+    if _miss:
+        raise ValueError("기획 자료가 비어 있습니다 — " + ", ".join(_miss))
     run = {
         "id": uuid.uuid4().hex[:12], "from": int(ep_from), "to": int(ep_to), "cap": float(cap),
         "cost": 0.0, "state": state, "lock": threading.Lock(), "ver": 0,
@@ -2471,6 +2497,13 @@ if _ar:
     st.session_state["_autorun_id"] = _ar_id
     if _ar.get("sid") and not st.session_state.get("_sid"):
         st.session_state["_sid"] = _ar["sid"]
+    # ★ v2.3.19 — 새 브라우저 세션에서 ?run=만으로 다시 붙으면 입력 칸·시즌 아크·LOCKED가 비어 있었다.
+    #   (이전에는 비트·플랜만 옮겨 와서, 그 상태로 백업을 받으면 기획 자료가 빠진 백업이 됐다)
+    #   세션에 기획 자료가 없으면 자동 집필이 가진 전체 상태를 먼저 되돌린다.
+    if missing_planning_data(st.session_state) and not missing_planning_data(_ar["state"]):
+        with _ar["lock"]:
+            _full = _state_snapshot_json(_ar["state"])
+        _restore_snapshot(_full)
     if _ar.get("ver", 0) != st.session_state.get("_autorun_ver"):
         with _ar["lock"]:
             for _k in AUTORUN_KEYS:
@@ -4782,7 +4815,7 @@ if st.session_state["season_arc"]:
             key=f"gen_plan_{next_ep}",
             type="primary",
             use_container_width=True,
-            disabled=_AR_BUSY,
+            disabled=_AR_BUSY or bool(missing_planning_data(st.session_state)),
         ):
             prompt = build_episode_plan_prompt(
                 st.session_state["inputs"],
@@ -4809,6 +4842,10 @@ if st.session_state["episode_plans"]:
         unsafe_allow_html=True,
     )
 
+    _plan_miss = missing_planning_data(st.session_state)
+    if _plan_miss:
+        st.error("⛔ 기획 자료가 비어 있어 씬 플랜·비트 집필을 막았습니다 — " + ", ".join(_plan_miss)
+                 + ". 기획 자료 없이 쓰면 기획안과 다른 이야기가 나옵니다. 입력 칸과 시즌 아크가 든 백업을 불러오세요.")
     # ★ v2.3.13 — 자동 연속 집필
     _ar_now = _jobs.AUTORUNS.get(st.session_state.get("_autorun_id") or "")
     _ar_running = bool(_ar_now) and not _ar_now.get("done")
@@ -4867,7 +4904,11 @@ if st.session_state["episode_plans"]:
                 help="점검만: 통독 점검 결과(걸린 문장 목록)만 남기고 원고는 그대로 둡니다. "
                      "고쳐 쓰기: 걸린 비트를 한 번씩 고쳐 씁니다 (비트당 $0.4~1.3).",
             )
-            _ar_ok = int(st.session_state["ar_to"]) >= int(st.session_state["ar_from"]) and not st.session_state.get("_job_id")
+            _ar_miss = missing_planning_data(st.session_state)
+            if _ar_miss:
+                st.error("기획 자료가 비어 있어 자동 집필을 시작할 수 없습니다 — " + ", ".join(_ar_miss)
+                         + ". 입력 칸과 시즌 아크가 든 백업을 불러오세요.")
+            _ar_ok = int(st.session_state["ar_to"]) >= int(st.session_state["ar_from"]) and not st.session_state.get("_job_id") and not _ar_miss
             if st.button("🚀 자동 연속 집필 시작", key="ar_start", type="primary",
                          use_container_width=True, disabled=not _ar_ok):
                 if not st.session_state.get("_sid"):
@@ -5053,7 +5094,7 @@ if st.session_state["episode_plans"]:
                 key=f"write_{selected_ep}_{next_beat}",
                 type="primary",
                 use_container_width=True,
-                disabled=(not _can_write) or _AR_BUSY,
+                disabled=(not _can_write) or _AR_BUSY or bool(missing_planning_data(st.session_state)),
             ):
                 # v1.7: 비트 구조 유형 추적
                 prev_struct = st.session_state.get("beat_structure_types", {}).get(
