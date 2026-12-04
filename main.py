@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.13 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.14 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -423,6 +423,11 @@
 ★ v2.3.13 (2026-12-04) — 자동 연속 집필
   [패치 BD] 시작 회부터 끝 회까지 씬 플랜 → 비트 8개를 서버에서 차례로 쓴다. 휴대폰 화면이 꺼져도 계속된다.
     단계마다 세션 보관에 저장하고, 비용 상한에 닿거나 중지를 누르면 진행 중인 호출만 마치고 멈춘다.
+★ v2.3.14 (2026-12-04) — 자동 연속 집필 보완
+  [패치 BE] 진행 표시의 금액이 수식으로 읽혀 깨지던 문제. 자동 집필 중에는 수동 비트 집필·씬 플랜 생성 버튼을 막는다.
+  [패치 BF] 내부 메모를 1,500자 안의 다섯 줄로 줄였다 (EP3 실측: 메모가 본문의 2~3배, 출력 비용 대부분).
+    확정 사실 표는 비트마다 바뀐 값만 적고 엔진이 합쳐 넘긴다. 직전 비트는 메모를 빼고 본문 끝만 넘긴다
+    (이전에는 끝 2,500자를 잘라서 마지막 씬 대신 메모가 들어갔다).
 """
 
 import streamlit as st
@@ -439,7 +444,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.13":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.14":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -459,7 +464,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.13"
+_EXPECTED_BUILD = "v2.3.14"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -524,7 +529,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.13"
+ENGINE_VERSION = "v2.3.14"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -2359,6 +2364,7 @@ if _sid_param and not st.session_state.get("_sid"):
         st.session_state["_sid_restored"] = True
     if _kept:
         st.session_state["_sid"] = _sid_param
+_AR_BUSY = False
 # ★ v2.3.13 — 자동 연속 집필이 돌고 있으면 그 결과를 세션으로 옮겨 온다 (보관 저장보다 먼저)
 _ar_id = st.session_state.get("_autorun_id") or st.query_params.get("run")
 _ar = _jobs.AUTORUNS.get(_ar_id) if _ar_id else None
@@ -2372,6 +2378,7 @@ if _ar:
                 st.session_state[_k] = copy.deepcopy(_ar["state"].get(_k))
             _ar_ver = _ar.get("ver", 0)
         st.session_state["_autorun_ver"] = _ar_ver
+_AR_BUSY = bool(_ar) and not _ar.get("done")  # ★ v2.3.14 — 자동 집필 중에는 수동 생성 버튼을 막는다
 if _session_has_work():
     if not st.session_state.get("_sid"):
         st.session_state["_sid"] = uuid.uuid4().hex[:16]
@@ -4671,6 +4678,7 @@ if st.session_state["season_arc"]:
             key=f"gen_plan_{next_ep}",
             type="primary",
             use_container_width=True,
+            disabled=_AR_BUSY,
         ):
             prompt = build_episode_plan_prompt(
                 st.session_state["inputs"],
@@ -4711,7 +4719,7 @@ if st.session_state["episode_plans"]:
             _status = "진행 중" if _ar_running else "끝남"
             st.markdown(
                 f"**EP{_ar_now['from']}~EP{_ar_now['to']} · {_status}** · 시작 {_ar_now['at']} · "
-                f"이번 실행 비용 ${_ar_now['cost']:.2f} / 상한 ${_ar_now['cap']:.0f}"
+                f"이번 실행 비용 \\${_ar_now['cost']:.2f} / 상한 \\${_ar_now['cap']:.0f}"
             )
             if _ar_now.get("now"):
                 st.caption(f"지금 쓰는 것: {_ar_now['now']}")
@@ -4720,7 +4728,7 @@ if st.session_state["episode_plans"]:
             if _ar_now.get("error"):
                 st.error("멈춤 — " + _ar_now["error"])
             if _ar_now.get("log"):
-                st.caption("\n\n".join(_ar_now["log"][-12:]))
+                st.caption("\n\n".join(_l.replace("$", "\\$") for _l in _ar_now["log"][-12:]))
             _c1, _c2 = st.columns(2)
             with _c1:
                 if st.button("🔄 진행 상황 새로 보기", key="ar_refresh", use_container_width=True):
@@ -4933,7 +4941,7 @@ if st.session_state["episode_plans"]:
                 key=f"write_{selected_ep}_{next_beat}",
                 type="primary",
                 use_container_width=True,
-                disabled=not _can_write,
+                disabled=(not _can_write) or _AR_BUSY,
             ):
                 # v1.7: 비트 구조 유형 추적
                 prev_struct = st.session_state.get("beat_structure_types", {}).get(

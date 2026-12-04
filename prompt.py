@@ -2295,7 +2295,7 @@ def build_adaptive_context(episode_beats: dict, current_ep: int, episode_summari
 import re as _re_v23
 
 # ★ 배포 직후 서버에 이전 모듈이 남아 있는지 main.py가 이 값으로 확인한다. 버전을 올릴 때 함께 올린다.
-MODULE_BUILD = "v2.3.13"
+MODULE_BUILD = "v2.3.14"
 
 # 프롬프트에 실을 수 있는 칸별 최대 글자 수 (이 안이면 전문 전달)
 CTX_LIMITS = {
@@ -2714,19 +2714,52 @@ def extract_fact_ledger(beat_text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _ledger_items(ledger: str) -> dict:
+    """확정 사실 표를 {항목: [값, ...]}로 읽는다."""
+    out = {}
+    for line in (ledger or "").split("\n"):
+        m = _re_v23.match(r"\s*[-•·]\s*([^:：]{2,30})[:：]\s*(.*)$", line)
+        if not m:
+            continue
+        key = m.group(1).strip().strip("*")
+        val = m.group(2).strip()
+        if not val or val in ("-", "없음", "변동 없음", "변경 없음", "그대로", "유지"):
+            continue
+        parts = [p.strip() for p in _re_v23.split(r"\s+/\s+|;\s*|；", val) if p.strip()]
+        out.setdefault(key, []).extend(parts)
+    return out
+
+
 def latest_fact_ledger(episode_beats: dict, ep_num: int, beat_num: int) -> str:
-    """이 비트 직전까지 쓰인 가장 최근의 확정 사실 표 (같은 회 → 앞 회 순)."""
+    """★ v2.3.14 — 이 비트 직전까지 쓰인 모든 확정 사실 표를 합친다.
+    (v2.3.8~13은 가장 최근 표 하나만 넘기고, 모델에게 매 비트 표 전체를 다시 적게 했다.
+     표가 비트마다 길어져 내부 메모가 본문의 2~3배가 됐다 — 「왕게임」 EP3 실측.)
+    이제 비트는 새로 정해지거나 바뀐 값만 적고, 합치는 일은 엔진이 한다."""
     episode_beats = episode_beats or {}
-    for b in range(beat_num - 1, -1, -1):
-        led = extract_fact_ledger(episode_beats.get(f"{ep_num}_{b}", ""))
-        if led:
-            return led
-    for e in range(ep_num - 1, 0, -1):
-        for b in range(7, -1, -1):
-            led = extract_fact_ledger(episode_beats.get(f"{e}_{b}", ""))
-            if led:
-                return led
-    return ""
+    order = []
+    for e in range(1, ep_num + 1):
+        for b in range(8):
+            if e == ep_num and b >= beat_num:
+                break
+            order.append(f"{e}_{b}")
+    merged = {}
+    for k in order:
+        for key, vals in _ledger_items(extract_fact_ledger(episode_beats.get(k, ""))).items():
+            cur = merged.setdefault(key, [])
+            if "날짜" in key or "시각" in key:
+                merged[key] = vals[-2:]
+                continue
+            for v in vals:
+                if v in cur:
+                    cur.remove(v)
+                cur.append(v)
+            merged[key] = cur[-20:]
+    if not merged:
+        return ""
+    lines = [f"[확정 사실 — EP{ep_num} Beat {beat_num} 직전까지 합친 표]"]
+    for key, vals in merged.items():
+        lines.append(f"- {key}: " + " / ".join(vals))
+    return "\n".join(lines)
 
 
 FACT_LEDGER_FORMAT = (
@@ -4169,6 +4202,10 @@ def build_write_episode_beat_prompt(
     # 직전 비트 연속성
     # ★ v2.0.8 — EP 첫 비트일 때는 prev_beat_text가 이전 EP 마지막 비트라는 점을 명시
     prev_block = ""
+    # ★ v2.3.14 — 직전 비트는 본문만 쓴다. 원고 끝에는 내부 메모가 붙어 있어서, 끝 2,500자를 자르면
+    #   마지막 씬이 아니라 메모(확정 사실 표)가 들어갔다.
+    if prev_beat_text:
+        prev_beat_text = split_beat_text(prev_beat_text)[0] or prev_beat_text
     if prev_beat_text:
         tail = prev_beat_text[-2500:]
         if is_first_beat_of_episode:
@@ -4602,36 +4639,16 @@ EP{ep_num} — Beat {beat_num}. {beat_info['name']}
 ═══════════════════════════════════════
 
 씬들을 순서대로 집필. 씬 사이 빈 줄 2개.
-마지막에 --- 후 내부 메모:
+마지막에 --- 후 내부 메모 (전체 1,500자 이내. 본문보다 길게 쓰지 않는다):
 - 비트 요약 1줄
 - ★ 주인공 행동: 원하는 것 / 막은 것 / 결과 (셋 중 하나라도 적을 수 없으면 '행동 없음'이라고 쓴다)
 - ★ [신규]: 기획 자료와 씬 플랜에 없는데 이 비트에서 새로 쓴 사건·인물·원인·지명 (없으면 '없음'). 각각 이유 한 줄.
-- SCOPE 검증: 씬 수 / 장소 수 / 등장 인물 수 / A:B 비중 / 시간 경과 (시작→끝)
-- 5단계 추적: ①STATUS QUO=S#? / ②EVENT=S#? / ③DECISION=S#? / ④CONSEQUENCE=S#? / ⑤NEW STATUS QUO=S#?
-- 작동한 장르 장치 목록
-- 핵심 요소 추적: 등장한 맥거핀/비밀/핵심장소/모티프
-- B-Story 진행: 이 비트에서 B-Story 시간축이 어떻게 전진했는가
-- 관객 심리: 현재 유지 중인 열린 질문 / Dramatic Irony
-- 비밀 경제: 이 비트에서의 비밀 상태
-- 빌런 추적: 이 비트에서 적대자가 한 구체적 행동 + 승/패 (빌런이 이겼는가?)
-- LOCKED 검증: LOCKED 항목 준수 여부 — 'OK' 또는 위반 항목 명시
-- 서사동력 추적: 이 비트에서 주인공의 행동이 desire_origin/arc_direction과 일치하는가? Goal↔Need 간극 진전도.
-- 보이스 점검: 각 인물의 speech_pattern 준수 여부
-- ⭐ 장르 드라이브 5점: ①정보비대칭 ②에스컬레이션↑/→/↓ ③적대자 행동+승패 ④타이머 ⑤장르 쾌감 1줄
-- ⭐ 액션 아이디어 전진: 전진/방해/무관
-- ⭐ 서사동력: Goal 추구 / Need 인식 / 간극 상태
-- AI ESCAPE 점검: A1~A22 중 위반 항목
-- ⭐ v2.0 표현 변주 점검: 캐릭터 시그니처 행동을 직전 비트와 다른 표현으로 썼는가? (YES/NO + 1줄)
-- ⭐ 장르 강제 체크 (Genre Enforcement):
-{genre_enforcement}
-- ⭐ 본질 검증 (v1.8):
-{essence_check}
-- ⭐ 장르 드리프트 체크: EP1의 톤과 이 비트의 톤이 같은 세계인가? (YES/NO + 1줄)
-- ⭐ fun_engine 작동: [{genre}]의 [fun_engine]이 이 비트에서 살아있는가? (YES/NO + 1줄)
+- LOCKED 검증: 'OK' 또는 위반 항목
+- 비밀 경제: 이 비트에서 바뀐 비밀 상태 1줄
 
 내부 메모는 반드시 '**내부 메모**' 한 줄로 시작한다 (구분선 '---' 바로 다음 줄).
-내부 메모의 맨 끝에 아래 표를 반드시 붙인다. 앞 비트에서 받은 표가 있으면 그 값을 모두 다시 적고, 이 비트에서 새로 정해진 값을 더한다.
-'이전 비트 그대로', '모두 유지'처럼 줄여 쓰지 않는다 — 다음 비트는 이 표만 받는다. 줄여 쓰면 값이 사라진다.
+내부 메모의 맨 끝에 아래 표를 붙인다. **이 비트에서 새로 정해지거나 바뀐 값만** 적는다.
+앞 비트의 값은 엔진이 합쳐서 다음 비트에 준다. 바뀐 것이 없는 항목은 '-'로 둔다. 한 항목에 값이 여럿이면 ' / '로 나눈다.
 {FACT_LEDGER_FORMAT.format(ep=ep_num, beat=beat_num)}
 """.strip()
     return _reorder_for_cache(_full_prompt, movable=(cold_open_block, cliff_block))
