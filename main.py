@@ -1,5 +1,5 @@
 """
-👖 BLUE JEANS SERIES ENGINE v2.3.19 — main.py
+👖 BLUE JEANS SERIES ENGINE v2.3.20 — main.py
 시즌 아크 → 에피소드 씬 플랜 → 비트 집필 파이프라인
 © 2026 BLUE JEANS PICTURES
 
@@ -448,6 +448,14 @@
     비어 있었다. 그 세션에서 받은 백업으로 다시 시작해 EP4 Beat 6~7과 EP5~8이 기획 자료 없이 쓰였다.
     다시 붙을 때 세션에 기획 자료가 없으면 자동 집필의 전체 상태를 되돌린다.
   [패치 BM] 시즌 아크·로그라인·캐릭터·스토리라인 가운데 하나라도 비면 씬 플랜 생성·비트 집필·자동 연속 집필을 막고 알린다.
+★ v2.3.20 (2026-12-04) — 「왕게임」 EP1~4 완성본 작가 수정 반영
+  [패치 BN] DOCX 씬 머리 판별이 S#20A. 처럼 숫자 뒤에 알파벳이 붙은 씬을 받는다. 지문 서식으로 찍히던 문제 수정.
+    재채번 때 S#20A·S#20B는 앞 씬 번호에 글자를 붙여 두고 뒤 씬 번호를 밀지 않는다.
+  [패치 BO] LOCKED가 비어 있어도 씬 플랜·비트 집필·자동 연속 집필을 막는다 (v2.3.19 점검 항목에 추가).
+  [패치 BP] 집필 규칙 추가 — 기준 사건 일수('서른여드레째')는 씬 헤딩에만, 대사·문자·메모·서류·화면에는 요일이나 '내일'.
+    화면·서류 문구에 기획상 사건 이름('피의 밤')을 찍지 않는다. 죽은 인물·압수·봉인물·열린 봉투의 상태를 되돌리지 않는다.
+    인물 사이 호칭을 회 내내 같게. 지문에 회상 설명을 쓰지 않는다.
+  [패치 BQ] 검증 C8 — 씬 헤딩 밖에 쓴 일수 표기를 경고로 보인다.
 """
 
 import streamlit as st
@@ -464,7 +472,7 @@ from datetime import datetime
 
 import jobs as _jobs  # ★ v2.3.2 — 생성 작업 서버 측 실행기
 # ★ v2.3.9 — 배포 직후 서버에 이전 jobs 모듈이 남아 있으면 다시 읽는다 (v2.3.8 ImportError와 같은 원인)
-if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.19":
+if getattr(_jobs, "MODULE_BUILD", "") != "v2.3.20":
     import importlib as _importlib_jobs
     # 진행 중 작업과 보관된 세션은 모듈을 다시 읽어도 잃지 않게 옮겨 담는다
     _kept_jobs = getattr(_jobs, "JOBS", {})
@@ -484,7 +492,7 @@ import importlib as _importlib
 import prompt as _prompt_mod
 # ★ v2.3.10 핫픽스 — 새 이름 하나를 정해 두고 검사하던 방식은 다음 배포에서 다시 깨졌다.
 #   모듈에 적힌 빌드 표기가 이 파일의 표기와 다르면 다시 읽는다.
-_EXPECTED_BUILD = "v2.3.19"
+_EXPECTED_BUILD = "v2.3.20"
 if getattr(_prompt_mod, "MODULE_BUILD", "") != _EXPECTED_BUILD:
     _prompt_mod = _importlib.reload(_prompt_mod)
 
@@ -554,7 +562,7 @@ from prompt import (
 # Series Engine 컨텍스트에서 동작하도록 통합.
 # ═══════════════════════════════════════════════════════════
 
-ENGINE_VERSION = "v2.3.19"
+ENGINE_VERSION = "v2.3.20"
 ENGINE_BUILD_DATE = "2026-12-03"
 
 
@@ -729,7 +737,7 @@ def _collect_body_lines(text: str):
         if not line:
             continue
         # 씬 헤딩 제외
-        if _re.match(r'^S#\d+\.', line):
+        if _re.match(r'^S#\d+[A-Za-z]?\.', line):
             continue
         # 비트 헤더 / EP 헤더 제외
         if _re.match(r'^(Beat\s+\d+|EP\d+\s*[—\-]|EPISODE\s+\d+|═{3,}|─{3,}|={3,}|━{3,})', line):
@@ -1041,6 +1049,8 @@ _VALIDATION_CHECKS = [
     ("C5", "대구 구문 초과", r'아니다\.|아니라\s', "warning", 1),
     ("C6", "이중 씬번호", r'S#\d+\.\s*S#\d+', "error", 0),
     ("C7", "시간 표기 비표준", r'—\s*(?:아침|정오|한밤중|늦은 밤|이른 아침|해질녘|황혼)', "warning", 0),
+    # ★ v2.3.20 — 기준 사건 일수는 씬 헤딩에만 쓴다 (대사·문자·메모에 '38일째', '서른여드레째'가 찍히던 문제)
+    ("C8", "헤딩 밖 일수 표기", r'^(?!\s*S#).*?(\d+\s*일째|(?:열|스무|서른|마흔|쉰)(?:하루|이틀|사흘|나흘|닷새|엿새|이레|여드레|아흐레|날)째)', "warning", 0),
 ]
 
 
@@ -2106,6 +2116,9 @@ def missing_planning_data(state: dict) -> list:
     for key, name in (("logline", "로그라인"), ("characters", "캐릭터"), ("structure", "스토리라인")):
         if not (inp.get(key) or "").strip():
             miss.append(name)
+    # ★ v2.3.20 — LOCKED도 비면 멈춘다 (「왕게임」 17:10 백업은 LOCKED·OPEN이 빈 채로 EP5~8을 썼다)
+    if not [x for x in ((state or {}).get("locked_items") or []) if str(x).strip()]:
+        miss.append("LOCKED")
     return miss
 
 
@@ -3316,15 +3329,20 @@ def make_series_docx_bytes(
         """헤딩에서 기존 S#번호를 떼고 엔진 채번으로 갈아끼운다."""
         if not auto_scene_number:
             return line
-        core = re.sub(r'^\s*S?#?\s*\d*\s*\.?\s*', '', line, count=1)
+        core = re.sub(r'^\s*S?#?\s*\d*[A-Za-z]?\s*\.?\s*', '', line, count=1)  # ★ v2.3.20 — S#20A. 도 받는다
         if not re.match(r'^(INT\.|EXT\.|INT\./EXT\.)', core, re.IGNORECASE):
             # 예상 밖 형태면 원본 유지 (안전)
             return line
         # ★ v2.3.10 — 교차 편집으로 같은 씬 번호의 헤딩이 여러 번 나오면 처음 매긴 번호를 그대로 쓴다
-        _orig = re.match(r'^\s*S?#?\s*(\d+)', line)
+        _orig = re.match(r'^\s*S?#?\s*(\d+[A-Za-z]?)', line)
         _orig_no = _orig.group(1) if _orig else None
         if _orig_no and _orig_no in _scene_seen:
             return f"S#{_scene_seen[_orig_no]}. {core.strip()}"
+        # ★ v2.3.20 — S#20A·S#20B는 앞 씬 번호에 글자를 붙여 둔다. 뒤 씬 번호를 밀지 않는다 (작가 원고 표기)
+        if _orig_no and _orig_no[-1].isalpha() and _scene_counter[0] > 0:
+            _new = f"{_scene_counter[0]}{_orig_no[-1].upper()}"
+            _scene_seen[_orig_no] = _new
+            return f"S#{_new}. {core.strip()}"
         _scene_counter[0] += 1
         if _orig_no:
             _scene_seen[_orig_no] = _scene_counter[0]
@@ -3332,7 +3350,7 @@ def make_series_docx_bytes(
 
     # 정규식 패턴
     heading_re = re.compile(
-        r'^S?#?\d*\.?\s*(INT\.|EXT\.|INT\./EXT\.)\s*(.+)',
+        r'^S?#?\d*[A-Za-z]?\.?\s*(INT\.|EXT\.|INT\./EXT\.)\s*(.+)',
         re.IGNORECASE,
     )
     char_re = re.compile(
